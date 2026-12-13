@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "needs-attention": {
+      "command": "node",
+      "args": ["--no-warnings", "./codex/mcp.mjs"],
+      "cwd": ".",
+      "env_vars": ["HOME", "PATH", "PWD", "AQ_LANE", "AQ_DATA_DIR", "AQ_DB", "AQ_OVERLAY", "AQ_LEASE_MS"],
+      "startup_timeout_sec": 15,
+      "tools": {
+        "attention_status": { "approval_mode": "approve" }
+      }
+    }
+  }
+}
