@@ -148,6 +148,8 @@ test('no turn-end card without auto_cards, for a shell line, or when the agent p
   const t = aq('list').requests.find(r => r.source === 'turn-end')
   hook('prompt', { prompt: 'git status' })
   assert.equal(card(t.id).state, 'awaiting_human', 'a shell line is not a reply')
+  hook('prompt', { prompt: '/compact focus on the tests' })
+  assert.equal(card(t.id).state, 'awaiting_human', 'a slash command is not a reply')
 })
 
 test('a paused lane gets no answers until it resumes', async () => {
@@ -170,4 +172,17 @@ test('only_in keeps the hooks out of other folders', async () => {
   profile({ only_in: ['/elsewhere'] })
   assert.equal(hook('prompt', { prompt: 'go' }), null)
   assert.equal(card(pub.id).lanes[0].delivery, 'pending')
+})
+
+test('an answer two processes of one thread both see goes in once', async () => {
+  const call = server()
+  const pub = await call('attention_publish', DECISION)
+  answer(pub.id)
+  const pending = aq('sync', { lane: card(pub.id).lanes[0].lane, token: tokenOf(THREAD), session: THREAD, cwd: CWD }).pending
+  assert.equal(pending.length, 1)
+  const { deliver } = await import('./lane.mjs')
+  process.env.AQ_DB = env.AQ_DB; process.env.AQ_DATA_DIR = env.AQ_DATA_DIR; process.env.AQ_OVERLAY = env.AQ_OVERLAY
+  const l = { lane: card(pub.id).lanes[0].lane, token: tokenOf(THREAD), session: THREAD }
+  assert.equal(deliver(l, pending).length, 1, 'the first process hands it over')
+  assert.equal(deliver(l, pending).length, 0, 'the second, holding the same list, does not')
 })

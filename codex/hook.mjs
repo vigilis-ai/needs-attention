@@ -28,6 +28,7 @@ import { claim, deliver, resync } from './lane.mjs'
 
 const SHELL_TOOLS = /^(Bash|shell|local_shell|exec_command)$/
 const CLOSED = ['resolved', 'superseded', 'withdrawn']
+const SLASH_COMMAND = /^\s*\/[A-Za-z][\w:-]*(\s|$)/
 // How long post-tool waits for Codex to write the finished call to the session's record.
 const RECORD_WAIT_MS = () => Number(process.env.AQ_CODEX_RECORD_WAIT_MS || 1500)
 
@@ -90,7 +91,8 @@ export async function handle(event, input, env = process.env) {
   if (event === 'prompt') {
     const { notAReply } = await import('../hooks/detect.ts')
     const typed = String(input.prompt ?? '')
-    if (typed.trim() && !notAReply(typed)) run('answered-here', { lane: l.lane, token: l.token })
+    // A slash command (/clear, /compact focus on tests) is not an answer to the card.
+    if (typed.trim() && !SLASH_COMMAND.test(typed) && !notAReply(typed)) run('answered-here', { lane: l.lane, token: l.token })
     if (paused) return null
     return context('UserPromptSubmit', [...guidance(s.overlay), answersText(deliver(l, s.pending ?? [], [], { via: 'codex-prompt' }))])
   }

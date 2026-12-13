@@ -2,6 +2,9 @@
 // They run as separate processes, so they hold the lane with one token, worked out from the thread
 // id. The token decides which session holds a lane (one at a time, store/aq.mjs); it is not a
 // secret: the queue file is the user's own and any of their processes can write it.
+// One token per thread also means a resumed thread keeps its lane without a takeover, so answers it
+// already received are not sent again: unlike a new Claude Code session, a resumed Codex thread
+// still has them in its conversation. After /clear they are (session-start, lane-reset).
 import { createHash } from 'node:crypto'
 import { run } from '../store/aq.mjs'
 
@@ -52,6 +55,8 @@ export function deliver(l, before, after = [], { via = 'codex-tool-result', chan
     if (seen.has(key)) continue
     seen.add(key)
     const ack = run('delivered', { id: d.id, lane: l.lane, rev: d.rev, session: l.session, token: l.token, via })
+    // Already handed over (another process of the same thread got there first): not again.
+    if (ack.ok && ack.already) continue
     if (ack.ok) out.push(textOf(d))
     else if (changed && before.includes(d)) out.push(`${textOf(d)} (This answer arrived before your last call closed or replaced the request.)`)
   }
