@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+// The Codex host's hooks (codex/hooks.json): one short process per hook, reading Codex's JSON on
+// stdin and answering on stdout. Codex runs a plugin's hooks only once the person has trusted them,
+// and again after each change to the plugin; without them the MCP server (codex/mcp.mjs) still
+// works, and answers wait for the agent's next Needs Attention call.
+//
+//   session-start  take the thread's lane; give the agent the profile's guidance, the lane's open
+//                  requests and any answer waiting for it. After /clear, answers this thread
+//                  received but never closed are sent again.
+//   prompt         the person typed into the session: open end-of-turn cards were answered here.
+//                  The profile's guidance and any waiting answer go with the prompt.
+//   post-tool      a Bash call that is exactly an open action's check: whether it passed, read
+//                  from the session's record of that call (its exit code), closes or reopens the
+//                  card. Any waiting answer goes in after the call.
+//   stop           an answer that arrived during the turn keeps the turn going with it. Otherwise,
+//                  with auto_cards on, a turn that ends on a question becomes a card.
+//
+// A hook never blocks the session on its own failure: it writes the error to diag.log and exits.
+import { readFileSync, realpathSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { run, normalizeCommand } from '../store/aq.mjs'
+import { dataPaths } from '../store/paths.mjs'
+import { appendDiag } from '../store/diag.mjs'
+import { AUTH_FAILURE, AUTH_HINT, briefPrompt } from '../store/tools.mjs'
+import { world } from '../world/active.mjs'
+import { claim, deliver, resync } from './lane.mjs'
+
+const SHELL_TOOLS = /^(Bash|shell|local_shell|exec_command)$/
+const CLOSED = ['resolved', 'superseded', 'withdrawn']
+// How long post-tool waits for Codex to write the finished call to the session's record.
+const RECORD_WAIT_MS = () => Number(process.env.AQ_CODEX_RECORD_WAIT_MS || 1500)
+
+const context = (event, parts) => {
+  const text = parts.filter(Boolean).join('\n\n')
+  return text ? { hookSpecificOutput: { hookEventName: event, additionalContext: text } } : null
+}
+const answersText = answers => answers.length
+  ? `Needs Attention: the user answered from their queue. Act on each answer now:\n${answers.join('\n\n')}`
+  : ''
+// What the profile adds to every turn: its personal guidance, and with auto_cards the brief line.
+const guidance = overlay => overlay?.ok && overlay.active
+  ? [overlay.text, overlay.profile?.auto_cards === true ? briefPrompt(world) : '']
+  : []
+
+// The exit code of a finished command call, from the session's record (Codex writes an
+// item_completed CommandExecution with the call's id). null while it is still running, ran in the
+// background, or is not recorded: then it does not count as a check.
+export function exitCodeOf(transcript, callId) {
+  if (!transcript || !callId) return null
+  let text
+  try { text = readFileSync(transcript, 'utf8') } catch { return null }
+  for (const line of text.split('\n').reverse()) {
+    if (!line.includes(callId)) continue
+    let j
+    try { j = JSON.parse(line) } catch { continue }
+    const item = j?.payload?.item
+    if (j?.payload?.type === 'item_completed' && item?.id === callId && Number.isInteger(item.exit_code)) return item.exit_code
+  }
+  return null
+}
+
+async function exitCodeWithin(transcript, callId, ms) {
+  const until = Date.now() + ms
+  for (;;) {
+    const code = exitCodeOf(transcript, callId)
+    if (code !== null || Date.now() >= until) return code
+    await new Promise(r => setTimeout(r, 100))
+  }
+}
+
+// --- events ---------------------------------------------------------------------------
+export async function handle(event, input, env = process.env) {
+  const l = claim({ thread: String(input.session_id ?? ''), cwd: String(input.cwd ?? ''), env })
+  if (!l.ok || l.off) return null
+  const s = l.sync
+  const paused = !!s.paused
+
+  if (event === 'session-start') {
+    let pending = s.pending ?? []
+    if (input.source === 'clear') {
+      run('lane-reset', { lane: l.lane, token: l.token })
+      pending = resync(l).pending ?? []
+    }
+    if (paused) return null
+    const brief = run('brief', { lane: l.lane, token: l.token })
+    return context('SessionStart', [...guidance(s.overlay), brief.ok ? brief.text : '', answersText(deliver(l, pending, [], { via: 'codex-start' }))])
+  }
+
+  if (event === 'prompt') {
+    const { notAReply } = await import('../hooks/detect.ts')
+    const typed = String(input.prompt ?? '')
+    if (typed.trim() && !notAReply(typed)) run('answered-here', { lane: l.lane, token: l.token })
+    if (paused) return null
+    return context('UserPromptSubmit', [...guidance(s.overlay), answersText(deliver(l, s.pending ?? [], [], { via: 'codex-prompt' }))])
+  }
+
+  if (event === 'post-tool') {
+    if (!SHELL_TOOLS.test(String(input.tool_name ?? ''))) return null
+    const raw = input.tool_input?.command
+    const cmd = normalizeCommand(Array.isArray(raw) ? raw.join(' ') : raw)
+    const parts = []
+    if (cmd && (s.watch ?? []).some(w => w.verify_command === cmd)) {
+      const code = await exitCodeWithin(input.transcript_path, input.tool_use_id, RECORD_WAIT_MS())
+      // Only the command and whether it passed are recorded; never its output.
+      if (code !== null) run('observe', { lane: l.lane, token: l.token, command: cmd, ok: code === 0 })
+      else note(`${cmd} did not finish in the foreground; not counted as a check`)
+    }
+    const out = typeof input.tool_response === 'string' ? input.tool_response : JSON.stringify(input.tool_response ?? '')
+    if (AUTH_FAILURE.test(out)) parts.push(AUTH_HINT)
+    if (!paused) parts.push(answersText(deliver(l, resync(l).pending ?? [], [], { via: 'codex-tool' })))
+    return context('PostToolUse', parts)
+  }
+
+  if (event === 'stop') {
+    if (paused) return null
+    const answers = deliver(l, s.pending ?? [], [], { via: 'codex-stop' })
+    if (answers.length) return { decision: 'block', reason: answersText(answers) }
+    const text = String(input.last_assistant_message ?? '')
+    if (text && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true) await turnEndCard(l, input, text)
+    return null
+  }
+  return null
+}
+
+// A turn that ended on a question, unless the agent published a card itself this turn.
+async function turnEndCard(l, input, text) {
+  const { turnEndCardOf, endingTail, workLinksOf, domainOf } = await import('../hooks/detect.ts')
+  const marker = input.turn_id ? `t:${String(input.turn_id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 58)}` : undefined
+  const requests = l.sync.requests ?? []
+  if (marker && requests.some(r => r.origin_lane === l.lane && r.marker === marker)) return
+  const c = turnEndCardOf(text)
+  if (!c) return
+  const open = requests.find(r => r.source === 'turn-end' && r.origin_lane === l.lane && (!r.response || r.response === 'defer') && !CLOSED.includes(r.state))
+  const work = workLinksOf({ brief: c.brief?.links, lane: l.lane, messages: [{ role: 'assistant', text }] })
+  const kind = domainOf({ title: c.title, ask: c.ask, lane: l.lane, work_type: c.brief?.work_type })
+  const res = run('publish', {
+    kind: 'decision', ask_type: c.goAhead ? 'go-ahead' : 'choice', source: 'turn-end',
+    title: c.title, ask: c.ask,
+    blocked: 'this conversation', continues: 'nothing: the session waits for your answer',
+    defer_consequence: 'this conversation stays paused', supersedes: open?.id,
+    ...(c.options ? { options: c.options } : {}),
+    ...(c.brief ? {
+      recommendation: c.brief.recommendation, impact: c.brief.impact, reversible: c.brief.reversible, stage: c.brief.stage, work_type: c.brief.work_type,
+      ...(c.situation ? { situation: c.situation } : {}),
+    } : {}),
+    ...(work ? { links: work.links, links_from: work.from } : {}),
+    domain: kind.domain, domain_from: kind.from,
+    marker, lane: l.lane, token: l.token, session: l.session, cwd: l.cwd,
+  })
+  if (!res.ok) note(`turn-end card not posted: ${res.error}`)
+  else run('ending', { id: res.id, text: endingTail(text) })
+}
+
+function note(line) {
+  try { appendDiag(dirname(dataPaths().db), [{ at: new Date().toISOString(), host: 'codex', msg: `needs-attention: ${line}` }]) } catch { /* best effort */ }
+}
+
+async function main() {
+  const event = process.argv[2]
+  let input = {}
+  try { input = JSON.parse(readFileSync(0, 'utf8') || '{}') } catch { /* no input */ }
+  try {
+    const out = await handle(event, input)
+    if (out) process.stdout.write(JSON.stringify(out))
+  } catch (err) {
+    note(`hook ${event} failed: ${String(err?.message ?? err).slice(0, 300)}`)
+  }
+}
+
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) await main()

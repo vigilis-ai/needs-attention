@@ -1,0 +1,173 @@
+// The Codex hooks, run the way Codex runs them: `node codex/hook.mjs <event>` with Codex's JSON on
+// stdin, against a queue of their own. The MCP server and the person's side (answers) go to the
+// same queue, as they do in use.
+import { test, beforeEach, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, dirname } from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
+import { tokenOf } from './lane.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const HOOK = join(HERE, 'hook.mjs')
+const SERVER = join(HERE, 'mcp.mjs')
+const AQ = join(HERE, '..', 'store', 'aq.mjs')
+const THREAD = 'thread-h'
+const CWD = '/work/demo'
+let dir, env, servers
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'na-codex-hook-'))
+  env = { ...process.env, AQ_DATA_DIR: dir, AQ_DB: join(dir, 'queue.db'), AQ_OVERLAY: join(dir, 'profile.json'), AQ_CODEX_RECORD_WAIT_MS: '300' }
+  delete env.AQ_LANE
+  servers = []
+})
+afterEach(() => {
+  for (const s of servers) s.kill()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+const aq = (cmd, args = {}) => JSON.parse(execFileSync('node', ['--no-warnings', AQ, cmd, JSON.stringify(args)], { env, encoding: 'utf8' }))
+const hook = (event, input = {}) => {
+  const out = execFileSync('node', ['--no-warnings', HOOK, event], { env, encoding: 'utf8', input: JSON.stringify({ session_id: THREAD, cwd: CWD, turn_id: 'turn-1', ...input }) })
+  return out ? JSON.parse(out) : null
+}
+const profile = p => writeFileSync(env.AQ_OVERLAY, JSON.stringify({ version: 1, enabled: true, name: 'Tester', context: 'Testing.', preferences: ['Keep it short.'], reminders: [], ...p }))
+const ctx = out => out?.hookSpecificOutput?.additionalContext ?? ''
+const card = id => aq('list', { all: true }).requests.find(r => r.id === id)
+
+function server() {
+  const p = spawn('node', ['--no-warnings', SERVER], { env, stdio: ['pipe', 'pipe', 'inherit'] })
+  servers.push(p)
+  const waiting = new Map()
+  createInterface({ input: p.stdout }).on('line', l => { const m = JSON.parse(l); waiting.get(m.id)?.(m); waiting.delete(m.id) })
+  let next = 1
+  return (name, args = {}, turn = 'turn-1') => new Promise(resolve => {
+    const id = next++
+    waiting.set(id, m => resolve(JSON.parse(m.result.content[0].text)))
+    p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args, _meta: { threadId: THREAD, 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: turn, workspaces: { [CWD]: {} } } } } }) + '\n')
+  })
+}
+
+const DECISION = { kind: 'decision', title: 'Pick the export format', ask: 'CSV or JSON?', blocked: 'export', continues: 'tests', defer_consequence: 'export waits' }
+const ACTION = { kind: 'action', title: 'Login expired', ask: 'Log in again.', blocked: 'deploy', continues: 'tests', defer_consequence: 'deploy waits', verify_command: 'gh auth status' }
+const answer = (id, response = 'reply', text = 'JSON') => aq('respond', { id, rev: card(id).rev, response, ...(text ? { text } : {}), via: 'pane' })
+
+test('the hooks and the MCP server act for one thread as one lane', async () => {
+  const call = server()
+  const pub = await call('attention_publish', DECISION)
+  assert.equal(pub.ok, true, JSON.stringify(pub))
+  answer(pub.id)
+  const out = hook('prompt', { prompt: 'carry on' })
+  assert.match(ctx(out), /\[needs-attention nk-\w+ rev 2\].*"JSON"/s, 'the hook, not the server, delivered it')
+  assert.equal(card(pub.id).lanes[0].delivery, 'delivered')
+  const res = await call('attention_resolve', { id: pub.id })
+  assert.equal(res.ok, true, JSON.stringify(res))
+})
+
+test('session start gives the open requests and a waiting answer; nothing at all when there is nothing', async () => {
+  assert.equal(hook('session-start', { source: 'startup' }), null)
+  const call = server()
+  const pub = await call('attention_publish', DECISION)
+  answer(pub.id, 'reply', 'CSV')
+  const text = ctx(hook('session-start', { source: 'resume' }))
+  assert.match(text, /still has open:[\s\S]*Pick the export format/)
+  assert.match(text, /"CSV"/)
+})
+
+test('after /clear an answer delivered but never closed is sent again', async () => {
+  const call = server()
+  const pub = await call('attention_publish', DECISION)
+  answer(pub.id)
+  assert.match(ctx(hook('prompt', { prompt: 'go' })), /"JSON"/)
+  assert.equal(ctx(hook('prompt', { prompt: 'again' })), '', 'once')
+  assert.match(ctx(hook('session-start', { source: 'clear' })), /REDELIVERY/)
+})
+
+test('a passing check closes the action; a failing one schedules a retry; one still running does not count', async () => {
+  const call = server()
+  const pub = await call('attention_publish', ACTION)
+  answer(pub.id, 'done', null)
+  hook('prompt', { prompt: 'go' })
+  const transcript = join(dir, 'rollout.jsonl')
+  const record = (id, exit_code) => appendFileSync(transcript, JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', id, status: exit_code ? 'failed' : 'completed', exit_code } } }) + '\n')
+  writeFileSync(transcript, '')
+  hook('post-tool', { tool_name: 'Bash', tool_input: { command: 'gh auth status' }, tool_response: '', tool_use_id: 'call-running', transcript_path: transcript })
+  assert.equal(card(pub.id).lanes[0].outcome, 'open', 'no record: not a check')
+  record('call-fail', 1)
+  hook('post-tool', { tool_name: 'Bash', tool_input: { command: 'gh auth status' }, tool_response: 'not logged in', tool_use_id: 'call-fail', transcript_path: transcript })
+  assert.equal(card(pub.id).lanes[0].delivery, 'recheck')
+  record('call-pass', 0)
+  hook('post-tool', { tool_name: 'Bash', tool_input: { command: 'gh   auth status' }, tool_response: 'Logged in', tool_use_id: 'call-pass', transcript_path: transcript })
+  assert.equal(card(pub.id).lanes[0].outcome, 'verified')
+  assert.equal(card(pub.id).state, 'resolved')
+})
+
+test('an answer that arrives mid-turn goes in after the next tool call, or keeps the turn going at its end', async () => {
+  const call = server()
+  const a = await call('attention_publish', DECISION)
+  const b = await call('attention_publish', { ...DECISION, title: 'Pick a name' })
+  answer(a.id)
+  assert.match(ctx(hook('post-tool', { tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: '' })), /"JSON"/)
+  answer(b.id, 'reply', 'Atlas')
+  const stop = hook('stop', { last_assistant_message: 'Done.', stop_hook_active: false })
+  assert.equal(stop.decision, 'block')
+  assert.match(stop.reason, /"Atlas"/)
+  assert.equal(hook('stop', { last_assistant_message: 'Done.', stop_hook_active: true }), null, 'nothing left: the turn ends')
+})
+
+test('a credential failure gets the publish hint', () => {
+  const out = hook('post-tool', { tool_name: 'Bash', tool_input: { command: 'aws s3 ls' }, tool_response: 'An error occurred (ExpiredToken) when calling the ListBuckets operation' })
+  assert.match(ctx(out), /expired or missing credential/)
+})
+
+test('with auto_cards, a turn ending on a question becomes a card; typing in the session closes it', () => {
+  profile({ auto_cards: true })
+  assert.match(ctx(hook('session-start', { source: 'startup' })), /\*\*Decision:\*\*/, 'the brief line is asked for')
+  hook('stop', { last_assistant_message: 'The build is ready.\n\nShould I deploy it to staging now?', stop_hook_active: false })
+  const posted = aq('list').requests.filter(r => r.source === 'turn-end')
+  assert.equal(posted.length, 1)
+  assert.match(posted[0].title, /deploy it to staging/)
+  hook('prompt', { prompt: 'yes, go ahead' })
+  assert.equal(card(posted[0].id).state, 'resolved')
+})
+
+test('no turn-end card without auto_cards, for a shell line, or when the agent published this turn', async () => {
+  const q = { last_assistant_message: 'Should I deploy it to staging now?', stop_hook_active: false }
+  hook('stop', q)
+  assert.equal(aq('list').requests.length, 0, 'auto_cards is off by default')
+  profile({ auto_cards: true })
+  const call = server()
+  await call('attention_publish', DECISION, 'turn-9')
+  hook('stop', { ...q, turn_id: 'turn-9' })
+  assert.equal(aq('list').requests.filter(r => r.source === 'turn-end').length, 0)
+  hook('stop', { ...q, turn_id: 'turn-10' })
+  const t = aq('list').requests.find(r => r.source === 'turn-end')
+  hook('prompt', { prompt: 'git status' })
+  assert.equal(card(t.id).state, 'awaiting_human', 'a shell line is not a reply')
+})
+
+test('a paused lane gets no answers until it resumes', async () => {
+  const call = server()
+  const pub = await call('attention_publish', DECISION)
+  const lane = card(pub.id).lanes[0].lane
+  assert.equal(aq('pause', { lane, token: tokenOf(THREAD), paused: true }).ok, true)
+  answer(pub.id)
+  assert.equal(hook('prompt', { prompt: 'go' }), null)
+  assert.equal(hook('stop', { last_assistant_message: 'Done.' }), null)
+  assert.equal(card(pub.id).lanes[0].delivery, 'pending')
+  aq('pause', { lane, token: tokenOf(THREAD), paused: false })
+  assert.match(ctx(hook('prompt', { prompt: 'go' })), /"JSON"/)
+})
+
+test('only_in keeps the hooks out of other folders', async () => {
+  const call = server()
+  const pub = await call('attention_publish', DECISION)
+  answer(pub.id)
+  profile({ only_in: ['/elsewhere'] })
+  assert.equal(hook('prompt', { prompt: 'go' }), null)
+  assert.equal(card(pub.id).lanes[0].delivery, 'pending')
+})
