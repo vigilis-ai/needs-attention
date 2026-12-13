@@ -170,3 +170,64 @@ test('without a git workspace the lane takes the folder Codex started in', async
   assert.equal(lane.lane, 'plain-folder-thread-p')
   assert.equal(lane.cwd, '/work/plain-folder')
 })
+
+const answer = (id, text = 'JSON') => aq('respond', { id, rev: aq('list').requests.find(r => r.id === id).rev, response: 'reply', text, via: 'pane' })
+
+test('a lane\'s folder follows the thread\'s latest call', async () => {
+  const s = server()
+  await s.call('attention_publish', DECISION, 'thread-a', '/work/one')
+  await s.call('attention_status', {}, 'thread-a', '/work/two')
+  const l = aq('sync', { lane: 'one-thread-a', token: 'x', started: 0, session: 'thread-a', cwd: '/x' })
+  assert.equal(l.requests[0].lanes[0].cwd, '/work/two')
+})
+
+test('AQ_LANE names the first thread\'s lane only; a second thread still works', async () => {
+  const s = server({ AQ_LANE: 'codex-demo' })
+  const a = await s.call('attention_publish', DECISION, 'thread-a')
+  const b = await s.call('attention_publish', { ...DECISION, title: 'Second' }, 'thread-b')
+  assert.equal(b.data.ok, true, JSON.stringify(b.data))
+  const lanes = aq('list').requests.map(r => r.lanes[0].lane).sort()
+  assert.deepEqual(lanes, ['codex-demo', 'demo-thread-b'])
+  assert.notEqual(a.data.id, b.data.id)
+})
+
+test('an answer waiting when a call supersedes its request is still handed over', async () => {
+  const s = server()
+  const { data: first } = await s.call('attention_publish', DECISION)
+  answer(first.id)
+  const { data: next } = await s.call('attention_publish', { ...DECISION, title: 'Pick the format again', supersedes: first.id })
+  assert.equal(next.ok, true, JSON.stringify(next))
+  assert.equal(next.answers?.length, 1, JSON.stringify(next))
+  assert.match(next.answers[0], /"JSON"/)
+})
+
+test('an answer waiting when the agent withdraws that request is still handed over', async () => {
+  const s = server()
+  const { data: pub } = await s.call('attention_publish', DECISION)
+  answer(pub.id)
+  const w = await s.call('attention_resolve', { id: pub.id, withdraw: true })
+  assert.equal(w.data.ok, true, JSON.stringify(w.data))
+  assert.equal(w.data.answers?.length, 1, JSON.stringify(w.data))
+})
+
+test('a failed call leaves the waiting answers for the next call', async () => {
+  const s = server()
+  const { data: pub } = await s.call('attention_publish', DECISION)
+  answer(pub.id)
+  const bad = await s.call('attention_publish', { kind: 'decision', title: 'no ask' })
+  assert.equal(bad.isError, true)
+  assert.equal(bad.data.answers, undefined)
+  const next = await s.call('attention_status')
+  assert.equal(next.data.answers?.length, 1)
+})
+
+test('an action\'s answer tells the agent to withdraw after its check, not that the check closes it', async () => {
+  const s = server()
+  const { data: pub } = await s.call('attention_publish', {
+    kind: 'action', title: 'Login expired', ask: 'Log in again.', blocked: 'deploy', continues: 'tests',
+    defer_consequence: 'deploy waits', verify_command: 'gh auth status',
+  })
+  aq('respond', { id: pub.id, rev: aq('list').requests.find(r => r.id === pub.id).rev, response: 'done', via: 'pane' })
+  const { data } = await s.call('attention_status')
+  assert.match(data.answers[0], /In Codex the check is not observed: once it passes, call attention_resolve with withdraw: true/)
+})

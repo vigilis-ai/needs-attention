@@ -88,7 +88,10 @@ function laneFor(caller) {
     return { error: `Needs Attention is off in ${caller.cwd}: ${scope.reason}. Tell the user directly instead.` }
   let l = lanes.get(caller.thread)
   if (!l) {
-    let lane = process.env.AQ_LANE
+    // AQ_LANE names one lane: the first thread's. A lane has one owner, so a later thread of
+    // the same server gets a lane of its own rather than being locked out of a shared one.
+    const named = process.env.AQ_LANE
+    let lane = named && ![...lanes.values()].some(x => x.lane === named) ? named : ''
     if (!lane) {
       const id = store('identify', { session: caller.thread, cwd: caller.cwd, name: '' })
       if (!id.ok) return { error: `Needs Attention could not identify this lane: ${id.error}` }
@@ -97,6 +100,8 @@ function laneFor(caller) {
     l = { lane, token: randomUUID(), cwd: caller.cwd, session: caller.thread }
     lanes.set(caller.thread, l)
   }
+  // The lane keeps its name; its folder follows the thread's latest call.
+  l.cwd = caller.cwd
   const s = sync(l)
   if (!s.ok) return { error: `Needs Attention store failed: ${s.error}` }
   if (!s.owner) return { error: `lane "${l.lane}" is held by another live session; this session cannot act for it. Tell the user directly.` }
@@ -105,12 +110,25 @@ function laneFor(caller) {
 
 const sync = l => store('sync', { lane: l.lane, token: l.token, started, session: l.session, cwd: l.cwd, busy: false })
 
-// Hands the waiting answers to the agent, marking each delivered; one the store refuses stays pending.
-function deliver(l, pending) {
+// This host sees no shell commands yet, so an action is never closed by its check here.
+const CODEX_ACTION = ' (In Codex the check is not observed: once it passes, call attention_resolve with withdraw: true.)'
+const textOf = d => d.kind === 'action' ? d.message + CODEX_ACTION : d.message
+
+// Hands the waiting answers to the agent, marking each delivered. `before` is what was waiting
+// when the call came in: if the call itself closed or replaced one of those requests (a withdraw,
+// a publish with supersedes), the store no longer takes the delivery, but the answer is still
+// the person's and is passed on, flagged, rather than lost. Anything else the store refuses stays
+// pending for the next call.
+function deliver(l, before, after) {
+  const seen = new Set()
   const out = []
-  for (const d of pending) {
+  for (const d of [...before, ...after]) {
+    const key = `${d.id}@${d.rev}`
+    if (seen.has(key)) continue
+    seen.add(key)
     const ack = store('delivered', { id: d.id, lane: l.lane, rev: d.rev, session: l.session, token: l.token, via: 'codex-tool-result' })
-    if (ack.ok) out.push(d.message)
+    if (ack.ok) out.push(textOf(d))
+    else if (before.includes(d)) out.push(`${textOf(d)} (This answer arrived before your last call closed or replaced the request.)`)
   }
   return out
 }
@@ -136,9 +154,10 @@ export function callTool(name, args = {}, meta = {}) {
   } else {
     return { ok: false, error: `unknown tool ${name}` }
   }
-  // Answers that arrived since the last call, including one this call made ready.
-  const pending = name === 'attention_status' ? got.pending : sync(l).pending ?? []
-  const answers = deliver(l, pending)
+  // A failed call changed nothing: the waiting answers stay waiting for the next call.
+  if (res.ok === false) return res
+  // Answers waiting when the call came in, and any that arrived meanwhile.
+  const answers = deliver(l, got.pending, name === 'attention_status' ? [] : sync(l).pending ?? [])
   return answers.length ? { ...res, answers, answers_next: 'Act on each answer now: these are the user\'s responses from their Needs Attention queue.' } : res
 }
 
