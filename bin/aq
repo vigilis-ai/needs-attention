@@ -1,0 +1,3 @@
+#!/bin/bash
+# Store CLI: aq <command> '<json>'   e.g. aq list '{}'
+exec node --no-warnings "$(cd "$(dirname "$0")/.." && pwd)/store/aq.mjs" "$@"

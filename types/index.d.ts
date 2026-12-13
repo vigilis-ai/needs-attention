@@ -1,0 +1,93 @@
+export type NkLane = {
+  lane: string
+  task_ref: string | null
+  links?: Record<string, string[]> | null
+  blocked: string | null
+  continues: string | null
+  verify_command: string | null
+  redelivered: boolean
+  claimed_at: string | null
+  delivery: 'none' | 'pending' | 'delivered' | 'recheck'
+  outcome: 'open' | 'verified' | 'acknowledged' | 'withdrawn'
+  delivered_at: string | null
+  outcome_at: string | null
+  session: string | null
+  cwd: string | null
+  last_seen: string | null
+  busy: boolean
+  recheck_failures?: number
+  recheck_retries?: number | null
+  recheck_at?: string | null
+  recheck_failed_at?: string | null
+}
+export type NkRequest = {
+  id: string
+  kind: 'action' | 'decision' | 'approval' | 'checkin'
+  title: string
+  ask: string
+  blocked: string | null
+  continues: string | null
+  defer_consequence: string | null
+  verify_command: string | null
+  self_check?: string | null
+  domain?: string | null
+  ask_type?: 'go-ahead' | 'choice' | 'hands-on' | 'check-in' | null
+  source?: 'agent' | 'turn-end' | null
+  scope: string | null
+  options: string[] | null
+  origin_lane: string
+  state: 'awaiting_human' | 'human_responded' | 'awaiting_verification' | 'rechecking' | 'resolved' | 'deferred' | 'superseded' | 'withdrawn'
+  rev: number
+  note: string | null
+  response: string | null
+  response_text: string | null
+  responded_at: string | null
+  created_at: string
+  updated_at: string
+  lanes: NkLane[]
+  attrs?: { stage?: string; impact?: string; reversible?: boolean; work_type?: string; recommendation?: string; confidence?: string } | null
+  brief?: { situation?: string } | null
+  marker?: string | null
+  /** 1 when raised while its session was paused: never sent to the broker or the ledger. */
+  local?: number | null
+  remote?: string | null
+}
+export type NkOverlay = {
+  ok: boolean
+  path: string
+  active: boolean
+  error?: string
+  profile?: {
+    name: string
+    context?: string
+    preferences: string[]
+    reminders: { title: string; when: string; prompt: string; source?: string }[]
+    auto_cards?: boolean
+    /** true: this build's sink; a string: a sink by name (sinks/index.mjs). */
+    ledger?: boolean | string
+    status_band?: boolean
+    quiet_poll?: boolean
+    broker?: string
+  } | null
+}
+export type NkSnapshot = { now: string; requests: NkRequest[]; overlay?: NkOverlay }
+
+declare module 'claude-code' {
+  interface PluginState {
+    'needs-attention': {
+      snapshot: Shaped<NkSnapshot | null>
+      replyTo: string | null
+      flash: string | null
+      ownerToken: string | null
+      processStarted: number | null
+      laneIdentity: string | null
+      paneView: 'lane' | 'all' | 'insights' | null
+      /** The Insights view: local report (store/insights.mjs), broker figures, replies still being judged. */
+      insights: { days: number; report: any; broker: any; judging: number; at: number } | null
+      paneRepo: string | null
+      showHelp: boolean | null
+      /** Cards waiting on the person's Dismiss press (attention_propose_dismiss, /needs-attention dismiss). */
+      pendingDismiss: { ids: string[]; reason: string | null; by: 'you' | 'agent' } | null
+    }
+  }
+}

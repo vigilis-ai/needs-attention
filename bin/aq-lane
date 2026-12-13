@@ -1,0 +1,9 @@
+#!/bin/bash
+# Launch a Claude Code session as a Needs Attention lane, with the mod loaded for this session only.
+#   aq-lane <lane-name> [--pane] [extra claude args...]
+# Env: AQ_DB (default ~/.local/share/needs-attention/queue.db). --pane opens the Needs Attention pane at start.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LANE="${1:?usage: aq-lane <lane-name> [--pane] [claude args...]}"; shift
+PANE=0; if [[ "${1:-}" == "--pane" ]]; then PANE=1; shift; fi
+AQ_LANE="$LANE" AQ_PANE="$PANE" exec claude --plugin-dir "$ROOT" "$@"

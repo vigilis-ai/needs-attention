@@ -1,0 +1,12 @@
+{
+  "name": "needs-attention",
+  "description": "Needs Attention queue: agents publish human dependencies, a pane answers them, responses reach the right lanes and actions are re-verified.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Kevin Glynn and Stephen Fisher"
+  },
+  "homepage": "https://github.com/vigilis-ai/needs-attention",
+  "repository": "https://github.com/vigilis-ai/needs-attention",
+  "version": "1.0.0",
+  "license": "Apache-2.0"
+}

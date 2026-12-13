@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "enabled": true,
+  "name": "Your name",
+  "context": "Describe your role and the working habits you want to practice.",
+  "preferences": [
+    "Show me the smallest useful next step and the existing convention it follows."
+  ],
+  "reminders": [
+    {
+      "title": "Ship a small step",
+      "when": "Planning work, proposing new infrastructure, or expanding scope.",
+      "prompt": "Find the existing flow to reuse, name the smallest useful change, and leave later additions for later."
+    }
+  ]
+}

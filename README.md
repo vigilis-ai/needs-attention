@@ -1,0 +1,85 @@
+# Needs Attention
+
+A Claude Code mod for people who run many Claude Code sessions at once. When a session needs a person (a decision, a go-ahead, a login only you can do), it posts a card to one queue that every session on the machine shares. You answer from a pane beside the chat in any session, and the answer reaches the session that asked. An action card ("refresh your login") closes only after the session reruns its check and it passes.
+
+It runs only on your machine: the queue is a local SQLite file, and nothing is sent anywhere unless you turn on a sink or a broker (below).
+
+## Try it
+
+Needs Claude Code in a terminal and Node on the PATH.
+
+```bash
+git clone https://github.com/vigilis-ai/needs-attention
+claude --plugin-dir ./needs-attention
+```
+
+Type `/needs-attention` to open the pane. Then paste this into the session:
+
+> Publish one synthetic check-in titled "Needs Attention trial" using `attention_publish`. Ask me to acknowledge that I can see the card. Nothing real is blocked. When the acknowledgement arrives, call `attention_resolve` for that request. Do not change any files.
+
+Acknowledge the card in the pane, and check that the session receives the answer and closes its side.
+
+## What agents get
+
+| Tool | Does |
+|---|---|
+| `attention_publish` | Post an action, a decision or a check-in: what is blocked, what continues meanwhile, what happens if you defer. Optional: options and a recommendation, a domain, links to the work, a check command for actions. |
+| `attention_status` | This lane's open cards and the answers so far. |
+| `attention_resolve` | Close the agent's side once it has acted on the answer. An action closes only after its check passed in the foreground. |
+| `attention_propose_dismiss` | Propose closing cards nobody needs any more. Nothing closes until you press Dismiss. |
+
+Native Claude Code permissions stay the only authorization: the tools run after permission checks, and a denied call writes no card. Approval cards are disabled.
+
+## What you get
+
+- **The pane.** **This lane** shows the cards of the session you are in, **All lanes** every session's, narrowed by repo if you like. Reply, Go ahead, Done or Defer on each card. Cards from sessions not seen for a day go first and can be dismissed.
+- **Lanes.** A session's lane is its repo and the name you gave the conversation (`/name`), or `AQ_LANE` when launched with one.
+- **Questions at the end of a turn** (`"auto_cards": true`). A turn that ends on a question to you becomes a card by itself. Typing your answer in the session closes it instead. A card that asked you nothing has **Not a question**; a question that raised no card is raised with `/needs-attention missed`.
+- **A line above the prompt** (`"status_band": true`): how many cards wait here and across lanes.
+- **Insights** (`/needs-attention stats`): how long your sessions waited on you, on what, and how often you went with the agent's recommendation. Worked out from this machine's queue and transcripts; a small model on your own Claude account judges each reply once, and only its verdict is kept.
+- **Commands:** `/needs-attention pause` and `resume` for one session, `dismiss <id…>`, `doctor`, `trace`.
+
+## The profile
+
+Optional settings live in `profile.json` beside the queue (`~/.local/share/needs-attention/`); `examples/profile.json` is a starting point. Without one, every opt-in above is off. `"only_in"` limits the mod to some folders or GitHub orgs. A field the running version does not know is ignored.
+
+## Fitting it to your team
+
+Three folders hold everything that depends on where you work. Each has an `active.mjs` that picks one, and a generic one this repo uses.
+
+- **`world/`**: the work your cards link to. A world names its kinds of id (issues, tickets, requirements) and how to find them in a lane name, a conversation or a commit trailer, plus words that hint at a card's domain. The default world links nothing. See `world/README.md`.
+- **`sinks/`**: where a record of each ask goes, so a team can count what its sessions wait on people for. A record carries ids, times, labels and the outcome, never what was asked or answered. The default is none; `"ledger": "jsonl"` writes a local file. See `sinks/README.md`.
+- **`edges/`**: a broker, an MCP connector that lets you answer asks from somewhere else (another machine, a phone), named by the profile's `"broker"`. The mod calls the broker's tools itself and denies them to agents: only a person answers an ask. See `edges/README.md`.
+
+Keep your own layer in its own folder, point the three `active.mjs` files at it, and the core stays as it is. `store/boundary.test.mjs` checks that nothing else in the core reaches into it.
+
+## Data
+
+- The queue is `~/.local/share/needs-attention/queue.db`. `AQ_DATA_DIR`, `AQ_DB` and `AQ_OVERLAY` move it, the folder or the profile (absolute paths).
+- Cards and answers enter your Claude Code conversations, and copied briefs can hold project paths and session ids. The queue is one per user, not a boundary between projects.
+- `diag.log` beside the queue is a local debug record, capped at about 2 MB. `/needs-attention doctor` shows its end.
+
+## Tests
+
+```bash
+node --test store/*.test.mjs      # the store
+claude plugin test .              # the hooks, the pane and detection
+```
+
+`tests/samples/` holds invented turn endings, each with the card a person would want and the card detection makes today. A change to detection that alters one fails the tests until you update it.
+
+Both run on every push and pull request, with CodeQL and a gitleaks scan of the history. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## Limits
+
+- Each session runs a short Node process every two seconds while it polls the queue.
+- Approval cards and claims are off until a session can be bound to the person answering.
+- Tested in the local terminal. Remote Control pane rendering is not verified.
+
+## Issues
+
+Report bugs as GitHub issues. Report a security problem privately: see [SECURITY.md](SECURITY.md).
+
+## License
+
+Apache 2.0. See `LICENSE` and `NOTICE`.

@@ -1,0 +1,6 @@
+.local/
+node_modules/
+.claude-plugin/types/
+*.db
+*.db-shm
+*.db-wal

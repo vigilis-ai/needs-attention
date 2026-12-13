@@ -1,0 +1,20 @@
+#!/bin/bash
+# Optional source launcher. Installed users can launch claude normally.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+case "${1:-}" in
+  -h|--help)
+    echo 'Usage: needs-attention [console | <unique-lane-name> [--pane] [claude args...]]'
+    echo 'No arguments opens the console. Run worker lanes from their project directory.'
+    echo "Queue: ${AQ_DB:-${AQ_DATA_DIR:-$HOME/.local/share/needs-attention}/queue.db}"
+    exit 0 ;;
+  --status)
+    exec "$ROOT/bin/aq" list '{}' ;;
+  ''|console)
+    if [[ $# -gt 0 ]]; then shift; fi
+    cd "$ROOT"
+    # A requested command seats the pane even in a narrow terminal.
+    if [[ $# -eq 0 ]]; then set -- /needs-attention; fi
+    AQ_VIEW=all exec "$ROOT/bin/aq-lane" attention-console --pane "$@" ;;
+  *) exec "$ROOT/bin/aq-lane" "$@" ;;
+esac

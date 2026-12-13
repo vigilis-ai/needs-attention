@@ -1,0 +1,920 @@
+#!/usr/bin/env node
+// aq — the Needs Attention store. One SQLite file shared by every lane and
+// the pane. Usage: node aq.mjs <command> '<json args>'  → prints JSON.
+//
+// Guarantees, each covered by store/aq.test.mjs:
+// - Every write runs in BEGIN IMMEDIATE, so lanes and pane clicks serialize.
+// - A response carries the card's `rev`: a stale, duplicate or superseded click is refused.
+// - A lane is owned by one live session at a time (a lease renewed by `sync`);
+//   a crashed owner's lease lapses and the next session takes over, getting every
+//   answer the dead one received but did not close (marked REDELIVERY).
+// - An action closes as fixed only after the lane's own check, a single simple
+//   command, was observed to succeed; replies are information; withdrawal is separate.
+// - Approval publishing, responses, delivery and claims are disabled until participant binding is fixed.
+// - A failed check is retried after a backoff (the lane is prompted again) before the
+//   card reopens for the human, since a fix may still be settling (aq-voc.16).
+import { DatabaseSync } from 'node:sqlite'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { basename, dirname, join } from 'node:path'
+import { dataPaths } from './paths.mjs'
+import { randomBytes } from 'node:crypto'
+import { homedir } from 'node:os'
+import { loadOverlay, scopeOf } from './overlay.mjs'
+import { queueInstallId } from './install.mjs'
+import { appendDiag, tailDiag } from './diag.mjs'
+import { world } from '../world/active.mjs'
+
+const KINDS = ['action', 'decision', 'checkin']
+// Optional labels for reporting how often, and for how long, work waits on a person.
+const DOMAINS = ['development', 'release-ops', 'product-design', 'security', 'comms', 'business']
+// What a lane's waiting work belongs to, recorded as it stands when the lane asks: the world's kinds.
+const LINK_KINDS = world.kinds.map(k => k.key)
+// How the person is asked. go-ahead is a decision whose usual answer is "yes, as proposed".
+const ASK_TYPES = ['go-ahead', 'choice', 'hands-on', 'check-in']
+const ASK_TYPE_OF_KIND = { action: 'hands-on', decision: 'choice', checkin: 'check-in' }
+// agent: the agent called attention_publish. turn-end: the mod posted the question
+// a turn ended on (opt-in, profile auto_cards); it closes itself when answered.
+const SOURCES = ['agent', 'turn-end']
+// The brief an asking agent writes while it still holds the context (0.11.0). Labels go to
+// the text-free ledger and broker attrs; situation is private text.
+const STAGES = ['early', 'mid', 'late']
+const IMPACTS = ['local', 'repo', 'prod', 'customer']
+const WORK_TYPES = ['bugfix', 'feature', 'design', 'ops', 'security', 'research', 'docs']
+// Where a card's links and domain came from: the brief line, the agent's publish call, or the
+// mod reading the lane and the conversation. Kept as attrs so the ledger can judge the inference.
+const LINKS_FROM = ['brief', 'lane', 'conversation']
+const DOMAIN_FROM = ['brief', 'agent', 'inferred']
+const CONFIDENCE = ['low', 'med', 'high']
+const APPROVAL_DISABLED = 'Approval cards are disabled until participant binding is fixed. Use native tool permissions; do not act on prior queue approvals.'
+const disabledApproval = () => ({ ok: false, error: APPROVAL_DISABLED })
+const RESPONSES = {
+  action: ['done', 'reply', 'defer'],
+  decision: ['reply', 'defer'],
+  approval: ['approve', 'deny', 'reply', 'defer'],
+  checkin: ['ack', 'reply', 'defer'],
+}
+const ENDING_LABELS = ['card', 'none']
+const OPEN = "state NOT IN ('resolved','superseded','withdrawn')"
+const LEASE_MS = () => Number(process.env.AQ_LEASE_MS || 15000)
+// sync rewrites the lane's heartbeat only when it is older than this, well inside the lease and the
+// pane's 10 s "online" window, or when something about the lane changed.
+const HEARTBEAT_REFRESH_MS = () => Math.min(5000, LEASE_MS() / 3)
+// Pause before each retry of a failed check; an empty list reopens on the first failure.
+const RECHECK_BACKOFF_MS = () =>
+  (process.env.AQ_RECHECK_BACKOFF_MS ?? '5000,10000,20000,30000').split(',').map(s => s.trim()).filter(Boolean).map(Number)
+
+// SQLite does not run the busy handler for the rollback-to-WAL switch, so
+// busy_timeout alone leaves "database is locked" when several processes open a
+// fresh queue at once (aq-voc.18). Read the mode first (an initialized queue is
+// already WAL: no write, no lock), and retry the one-time switch until the
+// winner has finished; the retry then reads 'wal' and stops.
+function enableWal(db, budgetMs = 15000) {
+  const deadline = Date.now() + budgetMs
+  for (;;) {
+    try {
+      if (String(db.prepare('PRAGMA journal_mode').get().journal_mode).toLowerCase() === 'wal') return
+      db.exec('PRAGMA journal_mode=WAL')
+      return
+    } catch (err) {
+      if (!/locked|busy/i.test(String(err?.message)) || Date.now() > deadline) throw err
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.floor(Math.random() * 20))
+    }
+  }
+}
+
+// Bump with every change to the tables or migrations below. A store already at this version (or a
+// newer one, written by a newer copy of the mod) skips the schema check and its write lock.
+export const SCHEMA_VERSION = 1
+
+// Every session starts a store process every few seconds. node:sqlite has no
+// SQLITE_FCNTL_PERSIST_WAL, so the last connection to close checkpointed the WAL and deleted
+// queue.db-wal and -shm, and the next process created them again: hundreds of file creations and
+// deletions a minute across sessions, all of it work for fseventsd. A read-only connection never
+// deletes them, so a writer closes while one is open, then that one closes: the files stay.
+function keepWalOnClose(db, path) {
+  const close = db.close.bind(db)
+  db.close = () => {
+    let guard = null
+    try { guard = new DatabaseSync(path, { readOnly: true }); guard.prepare('SELECT 1').get() } catch { guard = null }
+    try { close() } finally { try { guard?.close() } catch { /* already closed */ } }
+  }
+  return db
+}
+
+// readOnly: for commands that only read. No schema check, no lock; a missing store opens as usual.
+export function open(path = dataPaths().db, { readOnly = false } = {}) {
+  if (readOnly && existsSync(path)) {
+    const db = new DatabaseSync(path, { readOnly: true })
+    db.exec('PRAGMA busy_timeout=15000')
+    return db
+  }
+  mkdirSync(dirname(path), { recursive: true })
+  const db = keepWalOnClose(new DatabaseSync(path), path)
+  // busy_timeout first: every later statement, the WAL switch included, then
+  // waits for a concurrent writer instead of failing with "database is locked".
+  db.exec('PRAGMA busy_timeout=15000')
+  // The WAL now outlives each process: a checkpoint trims it back to this size.
+  db.exec('PRAGMA journal_size_limit=4194304')
+  enableWal(db)
+  if (Number(db.prepare('PRAGMA user_version').get().user_version) >= SCHEMA_VERSION) return db
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS requests (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, ask TEXT NOT NULL,
+      blocked TEXT, continues TEXT, defer_consequence TEXT, dedupe_key TEXT,
+      verify_command TEXT, scope TEXT, options TEXT, origin_lane TEXT,
+      state TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 1, note TEXT,
+      response TEXT, response_text TEXT, responded_at TEXT,
+      superseded_by TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS request_lanes (
+      request_id TEXT NOT NULL, lane TEXT NOT NULL, task_ref TEXT, session TEXT, cwd TEXT,
+      joined_at TEXT NOT NULL, delivery TEXT NOT NULL DEFAULT 'none', delivery_rev INTEGER,
+      delivered_at TEXT, delivered_session TEXT,
+      outcome TEXT NOT NULL DEFAULT 'open', outcome_at TEXT,
+      PRIMARY KEY (request_id, lane));
+    CREATE TABLE IF NOT EXISTS lanes (
+      lane TEXT PRIMARY KEY, session TEXT, cwd TEXT, last_seen TEXT, busy INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS session_lanes (
+      session TEXT PRIMARY KEY, lane TEXT NOT NULL, cwd TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, request_id TEXT,
+      lane TEXT, type TEXT NOT NULL, detail TEXT);
+  `)
+  // Migrations for stores made by earlier versions.
+  const add = (table, col, type = 'TEXT') => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name)
+    if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`)
+  }
+  // Several globally loaded sessions may be the first to open a fresh queue.
+  // Serialize schema checks with their ALTERs so they cannot race each other.
+  tx(db, () => {
+    add('request_lanes', 'blocked'); add('request_lanes', 'continues'); add('request_lanes', 'verify_command')
+    add('request_lanes', 'redelivered', 'INTEGER DEFAULT 0'); add('request_lanes', 'claimed_at'); add('request_lanes', 'claimed_session')
+    add('lanes', 'owner_token')
+    // When the owning process started (0.12.3): of two processes on one conversation, the newer holds the lane.
+    add('lanes', 'owner_started', 'INTEGER')
+    add('requests', 'self_check')
+    add('request_lanes', 'recheck_failures', 'INTEGER DEFAULT 0'); add('request_lanes', 'recheck_at'); add('request_lanes', 'recheck_failed_at'); add('request_lanes', 'recheck_retries', 'INTEGER')
+    add('requests', 'domain'); add('request_lanes', 'links')
+    add('requests', 'ask_type'); add('requests', 'source')
+    add('requests', 'attrs'); add('requests', 'brief'); add('requests', 'marker'); add('requests', 'remote')
+    // /needs-attention pause (0.12.8): while a lane is paused, its new asks are local, and a local ask
+    // never goes to the broker or the ledger, then or after resume.
+    add('lanes', 'paused_at'); add('requests', 'local', 'INTEGER DEFAULT 0')
+    // The tail of the reply an end-of-turn card came from (0.11.12). Local only: no record sent to
+    // the broker or the ledger reads this table.
+    db.exec(`CREATE TABLE IF NOT EXISTS turn_endings (
+      request_id TEXT PRIMARY KEY, text TEXT NOT NULL, kept_at TEXT NOT NULL,
+      label TEXT, label_at TEXT, exported_at TEXT)`)
+    if (Number(db.prepare('PRAGMA user_version').get().user_version) < SCHEMA_VERSION) db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
+  })
+  return db
+}
+
+const now = () => new Date().toISOString()
+
+function tx(db, fn) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const r = fn()
+    db.exec('COMMIT')
+    return r
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+}
+
+// Events of closed cards (and lane events) older than this are deleted. Open cards keep theirs.
+export const EVENT_RETENTION_DAYS = 90
+export function pruneEvents(db, at = Date.now()) {
+  const cutoff = new Date(at - EVENT_RETENTION_DAYS * 864e5).toISOString()
+  return Number(db.prepare(`DELETE FROM events WHERE at < ? AND (request_id IS NULL OR request_id IN
+    (SELECT id FROM requests WHERE state IN ('resolved','superseded','withdrawn')))`).run(cutoff).changes)
+}
+
+function event(db, request_id, lane, type, detail = {}) {
+  db.prepare('INSERT INTO events (at, request_id, lane, type, detail) VALUES (?,?,?,?,?)').run(
+    now(), request_id ?? null, lane ?? null, type, JSON.stringify(detail),
+  )
+}
+
+const isPaused = (db, lane) => !!db.prepare('SELECT paused_at FROM lanes WHERE lane = ?').get(lane)?.paused_at
+
+const getReq = (db, id) => db.prepare('SELECT * FROM requests WHERE id = ?').get(id)
+const getLane = (db, id, lane) => db.prepare('SELECT * FROM request_lanes WHERE request_id = ? AND lane = ?').get(id, lane)
+const reqLanes = (db, id) => db.prepare('SELECT * FROM request_lanes WHERE request_id = ? ORDER BY joined_at').all(id)
+
+// The card's state follows from its response and its lanes; stored so the pane
+// and lanes read one value, recomputed after every change.
+function recompute(db, id) {
+  const r = getReq(db, id)
+  if (r.state === 'superseded') return r.state
+  const lanes = reqLanes(db, id)
+  let state
+  if (lanes.length > 0 && lanes.every(l => l.outcome === 'withdrawn')) state = 'withdrawn'
+  else if (!r.response) state = 'awaiting_human'
+  else if (r.response === 'defer') state = 'deferred'
+  else if (lanes.every(l => l.outcome !== 'open')) state = 'resolved'
+  else if (lanes.some(l => l.outcome === 'open' && l.recheck_failures > 0)) state = 'rechecking'
+  else if (lanes.some(l => l.outcome === 'open' && l.delivery === 'pending')) state = 'human_responded'
+  else state = 'awaiting_verification'
+  if (state !== r.state) {
+    db.prepare('UPDATE requests SET state = ?, updated_at = ? WHERE id = ?').run(state, now(), id)
+    event(db, id, null, 'state', { from: r.state, to: state })
+  }
+  return state
+}
+
+// --- lane ownership ---------------------------------------------------------
+// A lane is held by one token: one session process (it survives /clear and hot
+// reloads). Read inside the caller's transaction, so taking a lane is atomic.
+function laneOwner(db, lane) {
+  const row = db.prepare('SELECT * FROM lanes WHERE lane = ?').get(lane)
+  if (!row || !row.owner_token) return null
+  return Date.now() - Date.parse(row.last_seen) < LEASE_MS() ? row : null
+}
+function ownershipProblem(db, lane, token) {
+  const owner = laneOwner(db, lane)
+  if (owner && owner.owner_token !== token)
+    return `lane ${lane} is owned by live session ${owner.session} (seen ${owner.last_seen}); use a different AQ_LANE`
+  return null
+}
+
+// --- check commands -----------------------------------------------------------
+// A check must be one simple command, so the Bash call's exit status is the
+// check's own: no operators, redirections, expansions, comments, env prefixes,
+// or wrappers that run something else.
+const SHELL_SYNTAX = /[;&|<>$`\\()#\n\r{}]/
+const NOT_A_CHECK = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'eval', 'exec', 'env', 'command', 'builtin',
+  'time', 'nohup', 'xargs', 'echo', 'printf', 'true', 'false', ':', 'test', '[', 'sudo', 'doas', 'timeout', 'watch',
+  'nice', 'source', '.', 'node', 'python', 'python3', 'perl', 'ruby', 'osascript', 'script', 'cat'])
+export const normalizeCommand = c => String(c ?? '').trim().replace(/[ \t]+/g, ' ')
+function checkProblem(cmd) {
+  const c = normalizeCommand(cmd)
+  if (!c) return 'verify_command is empty'
+  if (SHELL_SYNTAX.test(c)) return 'verify_command must be one simple command: no ; & | < > $ ` \\ ( ) # { } or newlines'
+  const first = c.split(' ')[0]
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(first)) return 'verify_command must not start with an environment assignment'
+  if (NOT_A_CHECK.has(first.replace(/^.*\//, ''))) return `verify_command must run the check itself, not "${first}"`
+  return null
+}
+
+// --- secrets guard -----------------------------------------------------------
+const SECRET_PATTERNS = [
+  /\b(AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/,
+  /\bsk-[A-Za-z0-9_-]{20,}/,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
+  /aws_secret_access_key\s*[=:]/i,
+]
+const ASKS_FOR_SECRET =
+  /\b(paste|send|give|share|tell|provide|enter|type|reply with)\b[^.!?\n]{0,50}\b(code|otp|token|password|passphrase|secret|credentials?)\b/i
+const NEGATED = /\b(do not|don't|never|not|without)\b/i
+
+function secretProblem(fields) {
+  for (const [k, v] of Object.entries(fields)) {
+    if (typeof v !== 'string') continue
+    if (SECRET_PATTERNS.some(p => p.test(v))) return `field "${k}" looks like it contains a credential`
+    for (const sentence of v.split(/(?<=[.!?\n])/)) {
+      if (ASKS_FOR_SECRET.test(sentence) && !NEGATED.test(sentence))
+        return `field "${k}" asks the user to hand over a secret; ask them to act in their own terminal instead`
+    }
+  }
+  return null
+}
+
+// --- delivery text ------------------------------------------------------------
+// The marker the mod looks for in a conversation before injecting: the same
+// delivery is never injected twice into one conversation, while a redelivery
+// (after a crash or /clear) has a marker of its own. Before 0.11.8 it read [needs-kev …]; the
+// mod still recognises that form in a conversation.
+export function marker(id, rev, redelivered = 0, recheck = 0) {
+  return `[needs-attention ${id} rev ${rev}${recheck ? ` recheck ${recheck}` : ''}${redelivered ? ` redelivery ${redelivered}` : ''}]`
+}
+
+// r: the request joined with this lane's row (check, blocked, redelivery, claim).
+function message(r) {
+  if (r.kind === 'approval') return APPROVAL_DISABLED
+  const redelivery = r.redelivered
+    ? ` REDELIVERY: this answer already reached an earlier session of lane ${r.lane} at ${r.delivered_at}, which ended before closing it; that session may already have acted on it, so check the current state before acting.`
+    : ''
+  const head = `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user responded to your ${r.kind} request "${r.title}".${redelivery}`
+  const note = r.response_text ? ` the user's note: "${r.response_text}".` : ''
+  if (r.source === 'turn-end')
+    return r.response === 'defer'
+      ? `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user saw the question you ended your last turn with ("${r.title}") in their queue and DEFERRED it.${note} Continue with anything that does not depend on it. No need to call attention_resolve.`
+      : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered, from their queue, the question you ended your last turn with ("${r.title}"): "${r.response_text ?? ''}". Carry on from their answer. This card was posted for you; it closes by itself, no need to call attention_resolve.`
+  const ack = ` When you have acted on it, call attention_resolve with id ${r.id}.`
+  if (r.response === 'defer')
+    return (
+      `${head} the user DEFERRED it for now.${note} Do not wait on it: continue independent work (${r.continues}). ` +
+      `It stays open in the user's queue (consequence: ${r.defer_consequence}); you will get another message when the user responds. No need to call attention_resolve.`
+    )
+  if (r.kind === 'action' && r.recheck_failures > 0) {
+    const retries = r.recheck_retries
+    const last = r.recheck_failures >= retries
+    return (
+      `${head} RETRY ${r.recheck_failures} of ${retries}: your check \`${r.verify_command}\` failed at ${r.recheck_failed_at}, after the user's response; ` +
+      `the fix may still have been settling (for example a network change), so it is retried before the request reopens for the user. ` +
+      `Rerun exactly this check now, alone, with your Bash tool in the foreground: \`${r.verify_command}\`. A passing run closes this request for your lane and you can resume the blocked work (${r.blocked}). ` +
+      (last ? 'If it fails again, the request reopens for the user.' : 'If it fails again, you will be prompted to retry after a longer pause; do not sleep or loop on it yourself.') +
+      ` If this is no longer needed, call attention_resolve with withdraw: true.`
+    )
+  }
+  if (r.kind === 'action') {
+    const what = r.response === 'done' ? ` the user selected DONE — RECHECK.${note}` : ` the user replied: "${r.response_text ?? ''}".`
+    return (
+      `${head}${what} This is not proof the blocker is fixed. If it may be fixed, rerun exactly this check, alone, with your Bash tool in the foreground: \`${r.verify_command}\`. ` +
+      `A passing run closes this request for your lane and you can resume the blocked work (${r.blocked}); a failing run reopens it for the user. ` +
+      `If this is no longer needed, call attention_resolve with withdraw: true.`
+    )
+  }
+  switch (r.response) {
+    case 'ack':
+      return `${head} the user acknowledged it.${note}${ack}`
+    default:
+      return `${head} the user's answer: "${r.response_text ?? ''}".${ack}`
+  }
+}
+
+const LANE_JOIN = `SELECT r.*, l.lane, l.delivery_rev, l.delivered_at, l.redelivered, l.claimed_at, l.claimed_session,
+  l.recheck_failures, l.recheck_at, l.recheck_failed_at, l.recheck_retries,
+  COALESCE(l.verify_command, r.verify_command) AS verify_command,
+  COALESCE(l.blocked, r.blocked) AS blocked, COALESCE(l.continues, r.continues) AS continues
+  FROM request_lanes l JOIN requests r ON r.id = l.request_id`
+const WATCHABLE = `r.kind = 'action' AND r.response IS NOT NULL AND r.response NOT IN ('defer','withdrawn')
+  AND r.state != 'superseded' AND l.delivery IN ('delivered','recheck') AND l.outcome = 'open'`
+
+const NO_RECHECK = 'recheck_failures = 0, recheck_at = NULL, recheck_failed_at = NULL, recheck_retries = NULL'
+
+// Answers this lane received but did not close go back to pending, flagged as a
+// redelivery: the conversation that saw them is gone.
+function requeue(db, lane, why) {
+  const rows = db.prepare(`SELECT request_id FROM request_lanes WHERE lane = ? AND delivery = 'delivered' AND outcome = 'open'
+                           AND request_id IN (SELECT id FROM requests WHERE ${OPEN})`).all(lane)
+  for (const { request_id } of rows) {
+    db.prepare("UPDATE request_lanes SET delivery = 'pending', redelivered = redelivered + 1 WHERE request_id = ? AND lane = ?").run(request_id, lane)
+    event(db, request_id, lane, 'requeued', { why })
+    recompute(db, request_id)
+  }
+  return rows.length
+}
+
+function linksProblem(links) {
+  if (links === undefined) return null
+  if (!links || typeof links !== 'object' || Array.isArray(links)) return 'links must be an object'
+  for (const [k, v] of Object.entries(links)) {
+    if (!LINK_KINDS.includes(k)) return `links.${k} is not one of ${LINK_KINDS.join(', ')}`
+    if (!Array.isArray(v) || v.length > 20 || !v.every(x => typeof x === 'string' && x.trim() && x.length <= 200 && !/[\r\n]/.test(x)))
+      return `links.${k} must be up to 20 one-line strings (max 200 characters each)`
+  }
+  return null
+}
+const cleanLinks = links => {
+  const kept = Object.entries(links ?? {}).filter(([, v]) => v.length).map(([k, v]) => [k, v.map(x => x.trim())])
+  return kept.length ? JSON.stringify(Object.fromEntries(kept)) : null
+}
+
+function briefProblem(a) {
+  const enumOf = (k, list) => a[k] !== undefined && !list.includes(a[k]) ? `${k} must be one of ${list.join(', ')}` : null
+  for (const [k, list] of [['stage', STAGES], ['impact', IMPACTS], ['work_type', WORK_TYPES], ['confidence', CONFIDENCE], ['links_from', LINKS_FROM], ['domain_from', DOMAIN_FROM]]) {
+    const p = enumOf(k, list)
+    if (p) return p
+  }
+  if (a.reversible !== undefined && typeof a.reversible !== 'boolean') return 'reversible must be true or false'
+  if (a.situation !== undefined && (typeof a.situation !== 'string' || !a.situation.trim() || a.situation.length > 600))
+    return 'situation must be text, up to 600 characters'
+  if (a.recommendation !== undefined && (typeof a.recommendation !== 'string' || !a.recommendation.trim() || a.recommendation.length > 100 || /[\r\n]/.test(a.recommendation)))
+    return 'recommendation must be one line, up to 100 characters (normally one of the options)'
+  if (a.marker !== undefined && (typeof a.marker !== 'string' || !/^[A-Za-z0-9:_-]{1,64}$/.test(a.marker))) return 'marker must be a short id'
+  return null
+}
+const briefAttrs = a => {
+  const attrs = Object.fromEntries(['stage', 'impact', 'reversible', 'work_type', 'recommendation', 'confidence', 'links_from', 'domain_from']
+    .filter(k => a[k] !== undefined).map(k => [k, typeof a[k] === 'string' ? a[k].trim() : a[k]]))
+  return Object.keys(attrs).length ? JSON.stringify(attrs) : null
+}
+
+// Claude Code's own record of a running conversation (~/.claude/sessions/<pid>.json).
+function sessionFile(a, env = process.env) {
+  if (!a.session) return null
+  const dir = env.AQ_SESSIONS_DIR || join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'sessions')
+  let files
+  try { files = readdirSync(dir).filter(f => f.endsWith('.json')) } catch { return null }
+  for (const f of files) {
+    try {
+      const s = JSON.parse(readFileSync(join(dir, f), 'utf8'))
+      if (s.sessionId === a.session) return s
+    } catch { /* a file being rewritten; skip it */ }
+  }
+  return null
+}
+
+// The name a person gave the conversation (/name, /rename), which is also its
+// board slot. Claude Code records it beside the session's process; a mod has no
+// call for it. A derived (automatic) name is not a name the person chose.
+function sessionName(a, env = process.env) {
+  if (typeof a.name === 'string') return a.name
+  const f = sessionFile(a, env)
+  return f?.name && f.nameSource !== 'derived' ? f.name : null
+}
+const slug = name => (name ?? '').trim().replace(/\s+/g, '-').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 60)
+
+// --- commands -----------------------------------------------------------------
+const commands = {
+  // Normal `claude` launches have no AQ_LANE. A conversation keeps its lane on
+  // resume; distinct conversations in the same project must never share one.
+  identify(db, a) {
+    if (!a.session || !a.cwd) return { ok: false, error: 'identify needs session and cwd' }
+    return tx(db, () => {
+      const fallback = `${basename(a.cwd) || 'lane'}-${a.session}`
+      const name = slug(sessionName(a))
+      const named = name ? `${basename(a.cwd) || 'lane'}:${name}` : null
+      const taken = lane =>
+        db.prepare('SELECT 1 FROM session_lanes WHERE lane = ? AND session != ?').get(lane, a.session) ||
+        db.prepare('SELECT 1 FROM lanes WHERE lane = ? AND session IS NOT NULL AND session != ?').get(lane, a.session) ||
+        db.prepare('SELECT 1 FROM request_lanes WHERE lane = ? AND session IS NOT NULL AND session != ?').get(lane, a.session)
+      const known = db.prepare('SELECT lane FROM session_lanes WHERE session = ?').get(a.session)
+      if (known) {
+        // Named after its lane was made: take the name while nothing is waiting under the old one.
+        if (named && known.lane === fallback && !taken(named) &&
+            !db.prepare("SELECT 1 FROM request_lanes WHERE lane = ? AND outcome = 'open'").get(known.lane)) {
+          db.prepare('UPDATE session_lanes SET lane = ? WHERE session = ?').run(named, a.session)
+          return { ok: true, lane: named }
+        }
+        return { ok: true, lane: known.lane }
+      }
+      // Adopt names recorded by wrapper sessions before this mapping existed.
+      const previous = db.prepare('SELECT lane FROM lanes WHERE session = ? ORDER BY last_seen DESC LIMIT 1').get(a.session)
+        ?? db.prepare('SELECT lane FROM request_lanes WHERE session = ? OR delivered_session = ? ORDER BY joined_at DESC LIMIT 1').get(a.session, a.session)
+      const lane = previous?.lane ?? (named && !taken(named) ? named : fallback)
+      db.prepare('INSERT INTO session_lanes (session, lane, cwd) VALUES (?,?,?)').run(a.session, lane, a.cwd)
+      return { ok: true, lane }
+    })
+  },
+  publish(db, a) {
+    if (a.kind === 'approval') return disabledApproval()
+    if (!KINDS.includes(a.kind)) return { ok: false, error: `kind must be one of ${KINDS.join(', ')}` }
+    for (const f of ['lane', 'title', 'ask', 'blocked', 'continues', 'defer_consequence'])
+      if (!a[f] || typeof a[f] !== 'string') return { ok: false, error: `missing ${f}` }
+    if (a.kind === 'action') {
+      if (!a.verify_command)
+        return { ok: false, error: 'an action request needs verify_command: the check you will rerun once the user responds' }
+      const p = checkProblem(a.verify_command)
+      if (p) return { ok: false, error: p }
+    }
+    if (a.self_check !== undefined && typeof a.self_check !== 'string') return { ok: false, error: 'self_check must be text' }
+    if (a.domain !== undefined && !DOMAINS.includes(a.domain)) return { ok: false, error: `domain must be one of ${DOMAINS.join(', ')}` }
+    if (a.ask_type !== undefined && !ASK_TYPES.includes(a.ask_type)) return { ok: false, error: `ask_type must be one of ${ASK_TYPES.join(', ')}` }
+    if (a.ask_type === 'go-ahead' && a.kind !== 'decision') return { ok: false, error: 'a go-ahead is a decision request' }
+    if (a.source !== undefined && !SOURCES.includes(a.source)) return { ok: false, error: `source must be one of ${SOURCES.join(', ')}` }
+    const askType = a.ask_type ?? ASK_TYPE_OF_KIND[a.kind]
+    const options = a.options ?? (askType === 'go-ahead' ? ['Go ahead'] : undefined)
+    const lp = linksProblem(a.links)
+    if (lp) return { ok: false, error: lp }
+    const links = cleanLinks(a.links)
+    const bp = briefProblem(a)
+    if (bp) return { ok: false, error: bp }
+    const attrs = briefAttrs(a)
+    const brief = a.situation ? JSON.stringify({ situation: a.situation.trim() }) : null
+    const remote = sessionFile(a)?.bridgeSessionId ?? null
+    const problem = secretProblem({ title: a.title, ask: a.ask, blocked: a.blocked, continues: a.continues, defer_consequence: a.defer_consequence, scope: a.scope, verify_command: a.verify_command, self_check: a.self_check, links: links ?? undefined, situation: a.situation, recommendation: a.recommendation })
+    if (problem) return { ok: false, error: problem }
+    const check = a.kind === 'action' ? normalizeCommand(a.verify_command) : null
+
+    return tx(db, () => {
+      const owned = ownershipProblem(db, a.lane, a.token)
+      if (owned) return { ok: false, error: owned }
+      const t = now()
+      const existing = a.dedupe_key
+        ? db.prepare(`SELECT * FROM requests WHERE dedupe_key = ? AND ${OPEN} ORDER BY created_at LIMIT 1`).get(a.dedupe_key)
+        : undefined
+      if (existing && existing.id !== a.supersedes) {
+        if (existing.kind !== a.kind)
+          return { ok: false, error: `dedupe_key "${a.dedupe_key}" belongs to ${existing.id}, a request of kind ${existing.kind}; this one is kind ${a.kind}. Use a different dedupe_key.` }
+        if (a.kind === 'approval' && existing.scope !== a.scope)
+          return { ok: false, error: `dedupe_key "${a.dedupe_key}" belongs to ${existing.id} with a different approval scope («${existing.scope}»). Approvals merge only on an identical scope; use a different dedupe_key.` }
+        if (getLane(db, existing.id, a.lane)) {
+          db.prepare('UPDATE request_lanes SET session = ?, cwd = ?, task_ref = COALESCE(?, task_ref), blocked = ?, continues = ?, verify_command = ?, links = COALESCE(links, ?) WHERE request_id = ? AND lane = ?')
+            .run(a.session ?? null, a.cwd ?? null, a.task_ref ?? null, a.blocked, a.continues, check, links, existing.id, a.lane)
+        } else {
+          // A late joiner to an answered blocker gets that answer right away.
+          const answered = existing.response !== null
+          db.prepare(`INSERT INTO request_lanes (request_id, lane, task_ref, session, cwd, joined_at, delivery, delivery_rev, blocked, continues, verify_command, links)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(existing.id, a.lane, a.task_ref ?? null, a.session ?? null, a.cwd ?? null, t,
+            answered ? 'pending' : 'none', answered ? existing.rev : null, a.blocked, a.continues, check, links)
+          db.prepare('UPDATE requests SET updated_at = ? WHERE id = ?').run(t, existing.id)
+          event(db, existing.id, a.lane, 'joined', {})
+        }
+        if (a.self_check) db.prepare('UPDATE requests SET self_check = COALESCE(self_check, ?) WHERE id = ?').run(a.self_check, existing.id)
+        if (a.domain) db.prepare('UPDATE requests SET domain = COALESCE(domain, ?) WHERE id = ?').run(a.domain, existing.id)
+        return { ok: true, id: existing.id, deduped: true, state: recompute(db, existing.id) }
+      }
+      let id
+      do id = 'nk-' + randomBytes(2).toString('hex')
+      while (getReq(db, id))
+      db.prepare(`INSERT INTO requests (id, kind, title, ask, blocked, continues, defer_consequence, dedupe_key,
+                  verify_command, scope, options, origin_lane, self_check, domain, ask_type, source, attrs, brief, marker, remote, local, state, rev, created_at, updated_at)
+                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'awaiting_human', 1, ?, ?)`).run(
+        id, a.kind, a.title, a.ask, a.blocked, a.continues, a.defer_consequence, a.dedupe_key ?? null,
+        check, a.scope ?? null, options ? JSON.stringify(options) : null, a.lane, a.self_check || null, a.domain ?? null,
+        askType, a.source ?? 'agent', attrs, brief, a.marker ?? null, remote, isPaused(db, a.lane) ? 1 : 0, t, t)
+      db.prepare(`INSERT INTO request_lanes (request_id, lane, task_ref, session, cwd, joined_at, blocked, continues, verify_command, links) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+        .run(id, a.lane, a.task_ref ?? null, a.session ?? null, a.cwd ?? null, t, a.blocked, a.continues, check, links)
+      event(db, id, a.lane, 'published', { kind: a.kind })
+      if (a.supersedes) {
+        const old = getReq(db, a.supersedes)
+        if (old && !['resolved', 'superseded', 'withdrawn'].includes(old.state)) {
+          db.prepare("UPDATE requests SET state = 'superseded', superseded_by = ?, rev = rev + 1, updated_at = ? WHERE id = ?").run(id, t, old.id)
+          db.prepare("UPDATE request_lanes SET delivery = 'none' WHERE request_id = ? AND delivery = 'pending'").run(old.id)
+          event(db, old.id, a.lane, 'superseded', { by: id })
+        }
+      }
+      return { ok: true, id, deduped: false, state: 'awaiting_human' }
+    })
+  },
+
+  // --- turn-end examples (0.11.12) -------------------------------------------------------------
+  // Keep the tail of the reply an end-of-turn card came from, so the person can later mark the
+  // card as no question, or mark a missed one, as an example for the detection corpus.
+  // Unlabelled endings go after 14 days; labelled ones stay until exported to the corpus.
+  ending(db, a) {
+    if (typeof a.id !== 'string' || typeof a.text !== 'string' || !a.text.trim()) return { ok: false, error: 'ending needs id and text' }
+    if (a.label !== undefined && !ENDING_LABELS.includes(a.label)) return { ok: false, error: `label must be one of ${ENDING_LABELS.join(', ')}` }
+    return tx(db, () => {
+      const t = now()
+      db.prepare('DELETE FROM turn_endings WHERE label IS NULL AND kept_at < ?').run(new Date(Date.now() - 14 * 864e5).toISOString())
+      db.prepare(`INSERT INTO turn_endings (request_id, text, kept_at, label, label_at) VALUES (?,?,?,?,?)
+                  ON CONFLICT(request_id) DO UPDATE SET text = excluded.text, label = COALESCE(excluded.label, label),
+                  label_at = COALESCE(excluded.label_at, label_at)`)
+        .run(a.id, a.text.slice(-4000), t, a.label ?? null, a.label ? t : null)
+      return { ok: true }
+    })
+  },
+
+  // The person says an end-of-turn card asked them nothing. It closes (withdrawn for every lane, so
+  // nothing is delivered into the session) and its reply is kept as an example of no question.
+  'not-a-question'(db, a) {
+    return tx(db, () => {
+      const r = getReq(db, a.id)
+      if (!r) return { ok: false, error: 'unknown' }
+      if (r.source !== 'turn-end') return { ok: false, error: 'only an end-of-turn card can be marked as not a question' }
+      const answerable = r.state === 'awaiting_human' || r.state === 'deferred'
+      if (!answerable || r.rev !== a.rev)
+        return { ok: false, error: 'stale', detail: `card is ${r.state} at rev ${r.rev}; you answered rev ${a.rev}` }
+      const t = now()
+      db.prepare("UPDATE requests SET note = 'not a question', rev = rev + 1, updated_at = ? WHERE id = ?").run(t, r.id)
+      db.prepare(`UPDATE request_lanes SET outcome = 'withdrawn', outcome_at = ?, delivery = 'none', ${NO_RECHECK}
+                  WHERE request_id = ? AND outcome = 'open'`).run(t, r.id)
+      db.prepare("UPDATE turn_endings SET label = 'none', label_at = ? WHERE request_id = ?").run(t, r.id)
+      const kept = !!db.prepare('SELECT 1 FROM turn_endings WHERE request_id = ?').get(r.id)
+      event(db, r.id, null, 'not_a_question', { kept })
+      return { ok: true, id: r.id, kept, state: recompute(db, r.id) }
+    })
+  },
+
+  // The person closes a card nobody is waiting on any more (its session has not been seen for a
+  // day): recorded as withdrawn for every lane, nothing is delivered. Approvals stay withdraw-only.
+  dismiss(db, a) {
+    return tx(db, () => {
+      const r = getReq(db, a.id)
+      if (!r) return { ok: false, error: 'unknown' }
+      if (r.kind === 'approval') return { ok: false, error: 'approvals can only be withdrawn by their agent' }
+      if (['resolved', 'superseded', 'withdrawn'].includes(r.state)) return { ok: false, error: 'stale', detail: `card is already ${r.state}` }
+      const t = now()
+      db.prepare("UPDATE requests SET note = ?, rev = rev + 1, updated_at = ? WHERE id = ?").run(a.note ?? 'dismissed: session gone', t, r.id)
+      db.prepare(`UPDATE request_lanes SET outcome = 'withdrawn', outcome_at = ?, delivery = 'none', ${NO_RECHECK}
+                  WHERE request_id = ? AND outcome = 'open'`).run(t, r.id)
+      event(db, r.id, null, 'dismissed', {})
+      return { ok: true, id: r.id, state: recompute(db, r.id) }
+    })
+  },
+
+  // Labelled endings not yet in the corpus, for bin/turn-end-corpus.mjs review.
+  'corpus-candidates'(db) {
+    const rows = db.prepare(`SELECT e.request_id AS id, e.text, e.label, e.label_at, r.title FROM turn_endings e
+                             LEFT JOIN requests r ON r.id = e.request_id
+                             WHERE e.label IS NOT NULL AND e.exported_at IS NULL ORDER BY e.label_at`).all()
+    return { ok: true, candidates: rows }
+  },
+  'corpus-exported'(db, a) {
+    const ids = Array.isArray(a.ids) ? a.ids.filter(i => typeof i === 'string') : []
+    return tx(db, () => {
+      const t = now()
+      for (const id of ids) db.prepare('UPDATE turn_endings SET exported_at = ? WHERE request_id = ?').run(t, id)
+      return { ok: true, exported: ids.length }
+    })
+  },
+
+  respond(db, a) {
+    return tx(db, () => {
+      const r = getReq(db, a.id)
+      if (!r) return { ok: false, error: 'unknown' }
+      if (r.kind === 'approval') return disabledApproval()
+      const answerable = r.state === 'awaiting_human' || r.state === 'deferred'
+      if (!answerable || r.rev !== a.rev)
+        return { ok: false, error: 'stale', detail: `card is ${r.state} at rev ${r.rev}; you answered rev ${a.rev}` }
+      if (!RESPONSES[r.kind].includes(a.response))
+        return { ok: false, error: `a ${r.kind} request takes ${RESPONSES[r.kind].join('/')}` }
+      if (a.response === 'reply' && !a.text) return { ok: false, error: 'a reply needs text' }
+      if (SECRET_PATTERNS.some(p => p.test(a.text ?? ''))) return { ok: false, error: 'that reply looks like it contains a credential; it was not stored' }
+      const t = now()
+      const rev = r.rev + 1
+      db.prepare('UPDATE requests SET response = ?, response_text = ?, responded_at = ?, rev = ?, note = NULL, updated_at = ? WHERE id = ?')
+        .run(a.response, a.text ?? null, t, rev, t, r.id)
+      db.prepare(`UPDATE request_lanes SET delivery = 'pending', delivery_rev = ?, redelivered = 0, ${NO_RECHECK}
+                  WHERE request_id = ? AND outcome = 'open'`).run(rev, r.id)
+      // Where the answer was given (pane, or the broker's channel such as duet): a label, never text.
+      const via = typeof a.via === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(a.via) ? a.via : null
+      event(db, r.id, null, 'responded', { response: a.response, rev, ...(via ? { via } : {}) })
+      return { ok: true, id: r.id, rev, state: recompute(db, r.id) }
+    })
+  },
+
+  // Answers to deliver, and retries of a failed check that are now due.
+  pending(db, a) {
+    const rows = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND r.kind != 'approval' AND r.state != 'superseded' AND l.outcome = 'open'
+      AND (l.delivery = 'pending' OR (l.delivery = 'recheck' AND l.recheck_at <= ?)) ORDER BY r.responded_at`).all(a.lane, now())
+    return { ok: true, deliveries: rows.map(r => ({ id: r.id, rev: r.delivery_rev, marker: marker(r.id, r.delivery_rev, r.redelivered, r.recheck_failures), kind: r.kind, response: r.response, message: message({ ...r, rev: r.delivery_rev }) })) }
+  },
+
+  delivered(db, a) {
+    if (getReq(db, a.id)?.kind === 'approval') return disabledApproval()
+    return tx(db, () => {
+      const owned = ownershipProblem(db, a.lane, a.token)
+      if (owned) return { ok: false, error: 'stale', detail: owned }
+      const l = getLane(db, a.id, a.lane)
+      if (!l) return { ok: false, error: 'unknown' }
+      if (l.delivery_rev !== a.rev) return { ok: false, error: 'stale', detail: `delivery is at rev ${l.delivery_rev}` }
+      if (l.delivery === 'delivered') return { ok: true, already: true }
+      if (l.delivery !== 'pending' && l.delivery !== 'recheck') return { ok: false, error: 'stale' }
+      db.prepare("UPDATE request_lanes SET delivery = 'delivered', delivered_at = ?, delivered_session = ? WHERE request_id = ? AND lane = ?")
+        .run(now(), a.session ?? null, a.id, a.lane)
+      event(db, a.id, a.lane, 'delivered', { rev: a.rev, via: a.via ?? null, redelivery: !!l.redelivered, recheck: l.recheck_failures || 0 })
+      const r = getReq(db, a.id)
+      if (r.source === 'turn-end' && r.response !== 'defer') {
+        db.prepare("UPDATE request_lanes SET outcome = 'acknowledged', outcome_at = ? WHERE request_id = ? AND lane = ?").run(now(), a.id, a.lane)
+        event(db, a.id, a.lane, 'acknowledged', { note: 'turn-end card closed on delivery' })
+      }
+      return { ok: true, state: recompute(db, a.id) }
+    })
+  },
+
+  // A foreground Bash call of this lane that the mod saw finish. Credited only
+  // when it is exactly this lane's check for an action whose response reached
+  // the lane. Only success or failure is kept, never output.
+  observe(db, a) {
+    return tx(db, () => {
+      if (ownershipProblem(db, a.lane, a.token)) return { ok: false, matched: [] }
+      const cmd = normalizeCommand(a.command)
+      const rows = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND ${WATCHABLE}`).all(a.lane)
+      const matched = []
+      for (const r of rows) {
+        if (!r.verify_command || cmd !== r.verify_command) continue
+        const t = now()
+        matched.push(r.id)
+        // The retry budget is fixed when the first retry is scheduled.
+        const backoff = RECHECK_BACKOFF_MS()
+        const retries = r.recheck_failures > 0 ? (r.recheck_retries ?? backoff.length) : backoff.length
+        const failures = (r.recheck_failures ?? 0) + 1
+        if (a.ok) {
+          // A pass also cancels a retry prompt that is not yet due.
+          db.prepare("UPDATE request_lanes SET outcome = 'verified', outcome_at = ?, delivery = 'delivered', recheck_at = NULL WHERE request_id = ? AND lane = ?").run(t, r.id, a.lane)
+          event(db, r.id, a.lane, 'verified', { check: r.verify_command, after_failures: r.recheck_failures ?? 0 })
+        } else if (failures <= retries) {
+          // The fix may still be settling: prompt the lane to rerun after a pause; the card stays with the agent.
+          const at = new Date(Date.now() + (backoff[failures - 1] ?? backoff.at(-1) ?? 0)).toISOString()
+          db.prepare("UPDATE request_lanes SET delivery = 'recheck', recheck_failures = ?, recheck_at = ?, recheck_failed_at = ?, recheck_retries = ? WHERE request_id = ? AND lane = ?")
+            .run(failures, at, t, retries, r.id, a.lane)
+          event(db, r.id, a.lane, 'recheck_scheduled', { check: r.verify_command, failures, at })
+        } else {
+          const what = r.response === 'done' ? 'marked done' : `replied "${r.response_text ?? ''}"`
+          const tries = failures > 1 ? `: ${failures} checks failed, the last at ${t}` : ` at ${t}`
+          const note = `the user ${what} at ${r.responded_at}, but verification failed in lane ${a.lane}${tries} (\`${r.verify_command}\` failed).`
+          db.prepare('UPDATE requests SET response = NULL, response_text = NULL, responded_at = NULL, rev = rev + 1, note = ?, updated_at = ? WHERE id = ?').run(note, t, r.id)
+          db.prepare(`UPDATE request_lanes SET delivery = 'none', delivery_rev = NULL, ${NO_RECHECK} WHERE request_id = ? AND outcome = 'open'`).run(r.id)
+          event(db, r.id, a.lane, 'verify_failed', { check: r.verify_command, failures })
+        }
+        recompute(db, r.id)
+      }
+      return { ok: true, matched }
+    })
+  },
+
+  // Single use: the lane claims an approved action right before performing it.
+  // No configuration switch: re-enable only after participant binding is implemented.
+  claim() {
+    return disabledApproval()
+  },
+
+  // The person typed into the session itself: the turn-end cards still open
+  // for this lane were answered there. Closed with the time, never the text.
+  'answered-here'(db, a) {
+    return tx(db, () => {
+      const owned = ownershipProblem(db, a.lane, a.token)
+      if (owned) return { ok: false, error: owned }
+      const rows = db.prepare(`SELECT * FROM requests WHERE origin_lane = ? AND source = 'turn-end' AND ${OPEN}
+                               AND (response IS NULL OR response = 'defer')`).all(a.lane)
+      const t = now()
+      for (const r of rows) {
+        db.prepare(`UPDATE requests SET response = 'reply', response_text = '(answered in the session)', responded_at = ?,
+                    rev = rev + 1, note = 'answered in the session', updated_at = ? WHERE id = ?`).run(t, t, r.id)
+        db.prepare(`UPDATE request_lanes SET outcome = 'acknowledged', outcome_at = ?, delivery = 'none', ${NO_RECHECK} WHERE request_id = ? AND outcome = 'open'`).run(t, r.id)
+        event(db, r.id, a.lane, 'answered_in_session', {})
+        recompute(db, r.id)
+      }
+      return { ok: true, closed: rows.map(r => r.id) }
+    })
+  },
+
+  resolve(db, a) {
+    return tx(db, () => {
+      const owned = ownershipProblem(db, a.lane, a.token)
+      if (owned) return { ok: false, error: owned }
+      const r = getReq(db, a.id)
+      const l = r && getLane(db, a.id, a.lane)
+      if (!r || !l) return { ok: false, error: `no request ${a.id} for lane ${a.lane}` }
+      const t = now()
+      if (a.withdraw) {
+        if (l.outcome !== 'open') return { ok: true, already: true, state: r.state }
+        db.prepare(`UPDATE request_lanes SET outcome = 'withdrawn', outcome_at = ?, delivery = 'none', ${NO_RECHECK} WHERE request_id = ? AND lane = ?`).run(t, a.id, a.lane)
+        event(db, a.id, a.lane, 'withdrawn', { note: a.note ?? null })
+        return { ok: true, state: recompute(db, a.id) }
+      }
+      if (r.kind === 'approval') return disabledApproval()
+      if (r.state === 'superseded') return { ok: false, error: 'superseded' }
+      if (!r.response) return { ok: false, error: 'still awaiting the user; keep working on independent tasks' }
+      if (r.response === 'defer') return { ok: false, error: 'the user deferred this; it stays open. Continue independent work.' }
+      if (l.delivery !== 'delivered') return { ok: false, error: 'the response has not been delivered to this lane yet' }
+      if (l.outcome !== 'open') return { ok: true, already: true, state: r.state }
+      if (r.kind === 'action')
+        return { ok: false, error: `not verified: rerun \`${l.verify_command ?? r.verify_command}\` alone in the foreground with your Bash tool; a passing run closes this for your lane. If it is no longer needed, use withdraw: true.` }
+      db.prepare("UPDATE request_lanes SET outcome = 'acknowledged', outcome_at = ? WHERE request_id = ? AND lane = ?").run(t, a.id, a.lane)
+      event(db, a.id, a.lane, 'acknowledged', { note: a.note ?? null })
+      return { ok: true, state: recompute(db, a.id) }
+    })
+  },
+
+  'lane-reset'(db, a) {
+    return tx(db, () => {
+      if (ownershipProblem(db, a.lane, a.token)) return { ok: false, error: 'not owner' }
+      return { ok: true, redeliver: requeue(db, a.lane, 'lane_reset') }
+    })
+  },
+
+  // Pause or resume this lane's sending. Only the lane's owner may; the row exists once it has synced.
+  pause(db, a) {
+    return tx(db, () => {
+      if (ownershipProblem(db, a.lane, a.token)) return { ok: false, error: 'not owner' }
+      const t = now()
+      const r = a.paused
+        ? db.prepare('UPDATE lanes SET paused_at = COALESCE(paused_at, ?) WHERE lane = ?').run(t, a.lane)
+        : db.prepare('UPDATE lanes SET paused_at = NULL WHERE lane = ?').run(a.lane)
+      if (!r.changes) return { ok: false, error: 'this lane has not synced yet' }
+      event(db, null, a.lane, a.paused ? 'paused' : 'resumed', {})
+      return { ok: true, paused: isPaused(db, a.lane) }
+    })
+  },
+
+  heartbeat(db, a) {
+    db.prepare(`INSERT INTO lanes (lane, session, cwd, last_seen, busy, owner_token, owner_started) VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(lane) DO UPDATE SET session = excluded.session, cwd = excluded.cwd, last_seen = excluded.last_seen,
+                busy = excluded.busy, owner_token = excluded.owner_token, owner_started = excluded.owner_started`)
+      .run(a.lane, a.session ?? null, a.cwd ?? null, now(), a.busy ? 1 : 0, a.token ?? null, Number.isFinite(a.started) ? a.started : null)
+    return { ok: true }
+  },
+
+  list(db, a) {
+    const reqs = db.prepare(`SELECT * FROM requests ${a.all ? '' : `WHERE ${OPEN}`} ORDER BY created_at`).all()
+    const lanes = Object.fromEntries(db.prepare('SELECT * FROM lanes').all().map(l => [l.lane, l]))
+    return {
+      ok: true,
+      now: now(),
+      requests: reqs.map(r => ({
+        ...r,
+        options: r.options ? JSON.parse(r.options) : null,
+        attrs: r.attrs ? JSON.parse(r.attrs) : null,
+        brief: r.brief ? JSON.parse(r.brief) : null,
+        lanes: reqLanes(db, r.id).map(l => ({
+          lane: l.lane, task_ref: l.task_ref, links: l.links ? JSON.parse(l.links) : null, delivery: l.delivery, outcome: l.outcome,
+          blocked: l.blocked ?? r.blocked, continues: l.continues ?? r.continues,
+          verify_command: l.verify_command ?? r.verify_command, redelivered: !!l.redelivered, claimed_at: l.claimed_at,
+          recheck_failures: l.recheck_failures ?? 0, recheck_at: l.recheck_at, recheck_failed_at: l.recheck_failed_at, recheck_retries: l.recheck_retries,
+          delivered_at: l.delivered_at, outcome_at: l.outcome_at,
+          session: lanes[l.lane]?.session ?? l.session, cwd: lanes[l.lane]?.cwd ?? l.cwd,
+          last_seen: lanes[l.lane]?.last_seen ?? null, busy: !!lanes[l.lane]?.busy,
+        })),
+      })),
+    }
+  },
+
+  // One poll of a lane's mod, in one transaction: take or keep the lane (a
+  // lapsed owner's lease is taken over and its unclosed answers requeued),
+  // heartbeat; then this lane's pending deliveries, the checks to watch, and the queue.
+  sync(db, a) {
+    // The lane is already ours, seen a moment ago, with nothing about it changed: renewing the
+    // lease would only rewrite the same row. Checked without a lock; any doubt takes the full path.
+    const mine = db.prepare('SELECT * FROM lanes WHERE lane = ?').get(a.lane)
+    const known = a.session ? db.prepare('SELECT lane, cwd FROM session_lanes WHERE session = ?').get(a.session) : null
+    const fresh = mine && a.token !== undefined && mine.owner_token === a.token &&
+      Date.now() - Date.parse(mine.last_seen) < HEARTBEAT_REFRESH_MS() &&
+      mine.session === (a.session ?? null) && mine.cwd === (a.cwd ?? null) && !!mine.busy === !!a.busy &&
+      (mine.owner_started ?? null) === (Number.isFinite(a.started) ? a.started : null) &&
+      (!a.session || (known && known.lane === a.lane && known.cwd === (a.cwd ?? '')))
+    const own = fresh ? { owner: true, took_over: false, requeued: 0 } : tx(db, () => {
+      const row = db.prepare('SELECT * FROM lanes WHERE lane = ?').get(a.lane)
+      const live = laneOwner(db, a.lane)
+      // One conversation open in two processes (resumed in a second terminal while the first still
+      // runs): the newer process takes the lane, so the window the person is using gets its cards and
+      // answers. An older one, or a different conversation, still has to wait for the lease to lapse.
+      const newer = live && a.session && live.session === a.session && Number.isFinite(a.started) && a.started > (live.owner_started ?? 0)
+      if (live && live.owner_token !== a.token && !newer) return { owner: false, holder: live.session, seen: live.last_seen, same_session: !!a.session && live.session === a.session }
+      const tookOver = !row || row.owner_token !== a.token
+      commands.heartbeat(db, a)
+      if (a.session) db.prepare(`INSERT INTO session_lanes (session, lane, cwd) VALUES (?,?,?)
+        ON CONFLICT(session) DO UPDATE SET lane = excluded.lane, cwd = excluded.cwd`)
+        .run(a.session, a.lane, a.cwd ?? '')
+      const requeued = tookOver ? requeue(db, a.lane, 'takeover') : 0
+      if (tookOver) event(db, null, a.lane, 'owner', { session: a.session ?? null, previous: row?.session ?? null, requeued })
+      // About one heartbeat in a hundred, across every session: keeps the events table bounded
+      // without a schedule of its own. A delete of a few thousand rows at most.
+      if (Math.random() < 0.01) pruneEvents(db)
+      return { owner: true, took_over: tookOver, requeued }
+    })
+    const list = { ...commands.list(db, {}), overlay: loadOverlay(), install: queueInstallId(db), paused: isPaused(db, a.lane) }
+    if (!own.owner) return { ok: true, ...own, pending: [], watch: [], ...list }
+    const watch = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND ${WATCHABLE}`).all(a.lane).map(r => ({ id: r.id, verify_command: r.verify_command }))
+    return { ok: true, ...own, pending: commands.pending(db, a).deliveries, watch, ...list }
+  },
+
+  brief(db, a) {
+    const rows = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND r.${OPEN} AND l.outcome = 'open' ORDER BY r.created_at`).all(a.lane)
+    // Read-only: true only while an active lease is held by the caller's token; a missing
+    // or lapsed lease is not ownership (sync is what takes or renews the lease).
+    const owner = a.token === undefined ? undefined : laneOwner(db, a.lane)?.owner_token === a.token
+    if (rows.length === 0) return { ok: true, text: '', owner }
+    const lines = rows.map(r => {
+      if (r.kind === 'approval') return `- ${r.id} approval DISABLED: ${r.title}. ${APPROVAL_DISABLED}`
+      const approved = r.kind === 'approval' && r.response === 'approve'
+        ? ` (scope «${r.scope}»${r.claimed_at ? `; ALREADY CLAIMED at ${r.claimed_at}, do not perform again` : ''})`
+        : ''
+      const answer = r.response ? ` — the user's answer so far: ${r.response}${r.response_text ? ` "${r.response_text}"` : ''}${approved}` : ''
+      return `- ${r.id} [${r.state}] ${r.kind}: ${r.title} (blocked: ${r.blocked}${r.verify_command ? `; your check: ${r.verify_command}` : ''})${answer}`
+    })
+    return {
+      ok: true,
+      owner,
+      text:
+        `Needs Attention requests this lane (${a.lane}) still has open:\n${lines.join('\n')}\n` +
+        `Do not assume these blockers are fixed until a [needs-attention …] response arrives and, for actions, your check passes. Continue independent work meanwhile.`,
+    }
+  },
+
+  events(db, a) {
+    return { ok: true, events: db.prepare('SELECT * FROM events WHERE request_id = ? ORDER BY seq').all(a.id).map(e => ({ ...e, detail: JSON.parse(e.detail) })) }
+  },
+}
+
+// Commands that never write: they open the store read-only.
+const READ_ONLY = new Set(['list', 'brief', 'events'])
+
+// Any call may carry a third argument: lines the hooks module buffered for diag.log (it cannot
+// append to a file itself), kept apart from the command's own arguments. They are written before
+// the command runs, so a command that fails still logs them; the answer's `diag_written` tells the
+// module it can drop them.
+export function run(cmd, args, diagLines = null) {
+  let written = 0
+  if (Array.isArray(diagLines) && diagLines.length) {
+    try { written = appendDiag(dirname(dataPaths().db), diagLines) } catch { /* the log is best effort */ }
+  }
+  const out = dispatch(cmd, args)
+  return written && out && typeof out === 'object' ? { ...out, diag_written: written } : out
+}
+
+function dispatch(cmd, args) {
+  if (cmd === 'paths') return { ok: true, ...dataPaths() }
+  if (cmd === 'diag-tail') return { ok: true, ...tailDiag(dirname(dataPaths().db), Number(args?.n) || 20) }
+  if (cmd === 'overlay') return loadOverlay()
+  if (cmd === 'scope') return scopeOf(String(args?.cwd ?? process.cwd()))
+
+  const fn = commands[cmd]
+  if (!fn) return { ok: false, error: `unknown command ${cmd}; one of ${Object.keys(commands).join(', ')}` }
+  const db = open(undefined, { readOnly: READ_ONLY.has(cmd) })
+  try {
+    return fn(db, args ?? {})
+  } finally {
+    db.close()
+  }
+}
+
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
+  let out
+  try {
+    out = run(process.argv[2], JSON.parse(process.argv[3] ?? '{}'), process.argv[4] ? JSON.parse(process.argv[4]) : null)
+  } catch (err) {
+    out = { ok: false, error: String(err?.message ?? err) }
+  }
+  process.stdout.write(JSON.stringify(out) + '\n')
+}

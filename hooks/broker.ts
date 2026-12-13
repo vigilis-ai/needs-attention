@@ -1,0 +1,224 @@
+// The broker edge: publishes this lane's asks, checks for answers while the session waits at
+// the prompt, and holds every call while the network is out. What is particular to one broker
+// is the edge's (edges/active.mjs); session values come in through EdgeHost.
+import type { NkRequest } from '../types'
+import { edge as EDGE } from '../edges/active.mjs'
+import * as trace from './trace.ts'
+import * as diag from './diag.ts'
+import { aq, dlog, ledger } from './store-client.ts'
+import { freshness, staleness } from './freshness.ts'
+
+export type EdgeHost = { lane: string; requests: NkRequest[]; busy: boolean; onDelivered: () => void }
+
+// Set by the sync from the profile and the store; read here and by the doctor.
+export const edgeState = { server: null as string | null, install: '', probeUrl: null as string | null, quietUntil: 0, lastPollAt: 0 }
+
+// The broker's marker for this conversation's position: its message count.
+export async function markerOf($: any): Promise<string | undefined> {
+  try {
+    const m = await $.session.messages()
+    return Array.isArray(m) ? `m${m.length}` : undefined
+  } catch { return undefined }
+}
+
+// --- broker (opt-in: profile "broker" names the connector) --------------------------
+// Each session publishes its asks, says when the person moved it on, and checks for an answer
+// only while it sits at the prompt with an open ask of its own: one quick call every 20 s
+// (60 s after ten minutes), never a held-open request. Calls go through Claude Code's own
+// connection to the connector ($.mcp.call), so the sign-in is the connector's OAuth and this
+// mod holds no credential. The protocol is in edges/README.md. What is particular to one broker (its guard, probe
+// URL, limits and figures) is the edge's (edges/active.mjs).
+export const BROKER_ONLY: RegExp = EDGE.guardTools ?? /(?!)/
+// The answer and edge tools of the connector the profile names, whatever the edge's own guard says.
+const connectorKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+export function brokerOnly(tool: string, server: string | null = edgeState.server): boolean {
+  if (BROKER_ONLY.test(tool)) return true
+  if (!server || !connectorKey(server)) return false
+  const m = tool.match(/^mcp__(.+)__(attention_answer|edge_[a-z_]+)$/i)
+  return !!m && m[1]!.toLowerCase().replace(/[^a-z0-9]+/g, '_').includes(connectorKey(server))
+}
+const LISTEN_MS = 20_000
+const LISTEN_SLOW_MS = 60_000
+const RESEND_MS = 600_000
+let listening = false
+let lastListen = -Infinity
+let lastResend = -Infinity
+// What the edge last did, for /needs-attention doctor. Times are this session's clock.
+export const edgeDiag = { publishAt: 0, published: 0, listenAt: 0, listens: 0, known: null as string[] | null, answers: 0, delivered: 0, stale: 0, errorAt: 0, error: '' }
+export const noteError = (now: number, err: unknown) => { edgeDiag.errorAt = now; edgeDiag.error = String(err).slice(0, 200); diag.note('broker-error', edgeDiag.error) }
+
+// --- network gate ----------------------------------------------------------------------------
+// A broker call that cannot reach the network fails only once its timeout fires, and Claude Code
+// posts every failed connector call into the conversation, waking the agent for nothing. Asleep
+// with the lid closed, a Mac wakes for a few seconds at a time (DarkWake) with no network: every
+// waiting session's check failed at once, sixteen in one second. So the edge stops calling while
+// the network is out and starts again when it is back:
+//   - the local poll runs every 2 s, so a gap of 30 s between polls means the machine slept: the
+//     edge holds its calls, then probes before calling again;
+//   - a call that fails the way an unreachable network fails (timed out, DNS, refused, reset)
+//     holds them too;
+//   - while held, a plain HTTP request to the portal (profile "broker_probe" overrides the URL)
+//     probes every 15 s, then 30 s, then each minute. Any HTTP answer means the network is back;
+//     the probe is not a connector call, so a failed one posts nothing to the conversation;
+//   - back online, the session checks for answers at once and sends what changed meanwhile.
+// A failure that is not the network (the tool answered with an error) keeps its 60 s backoff.
+export const WAKE_GAP_MS = 30_000
+export const WAKE_SETTLE_MS = 15_000
+const PROBE_FIRST_MS = 15_000
+const PROBE_MAX_MS = 60_000
+const PROBE_TIMEOUT_MS = 5_000
+export const DEFAULT_PROBE_URL: string | null = EDGE.probeUrl
+const NETWORK_FAILURE = /timed? ?out|fetch failed|network|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENETDOWN|socket hang up|getaddrinfo|\bdns\b/i
+export const isNetworkFailure = (err: unknown) => NETWORK_FAILURE.test(String((err as any)?.message ?? err))
+// 0 while online; otherwise when the edge went offline and why.
+export const net = { offlineSince: 0, reason: '', nextProbeAt: 0, probeEvery: PROBE_FIRST_MS, probing: false, wakes: 0, outages: 0 }
+export function goOffline($: any, now: number, reason: string, settleMs = PROBE_FIRST_MS) {
+  if (!net.offlineSince) {
+    net.offlineSince = now
+    net.outages++
+    net.probeEvery = PROBE_FIRST_MS
+    dlog($, `needs-attention: network unavailable (${reason}); broker calls paused until it is back`)
+  }
+  net.reason = reason
+  net.nextProbeAt = Math.max(net.nextProbeAt, now + settleMs)
+}
+// Called on each sync that may reach the broker (poll() notes sleep first). True when it may call now.
+export async function edgeOnline($: any, now: number): Promise<boolean> {
+  if (!net.offlineSince) return true
+  if (net.probing || now < net.nextProbeAt) return false
+  net.probing = true
+  try {
+    // With no probe URL, the edge's own next call is the probe, after the usual backoff.
+    if (edgeState.probeUrl) {
+      const timeout = $.clock.sleep(PROBE_TIMEOUT_MS).then(() => { throw new Error('probe timed out') })
+      await Promise.race([$.http.fetch(edgeState.probeUrl, { method: 'GET' }), timeout])
+    }
+    dlog($, `needs-attention: network back after ${Math.round((now - net.offlineSince) / 1000)}s; broker calls resumed`)
+    net.offlineSince = 0
+    net.reason = ''
+    net.nextProbeAt = 0
+    edgeState.quietUntil = 0
+    lastListen = -Infinity
+    return true
+  } catch {
+    net.probeEvery = Math.min(net.probeEvery * 2, PROBE_MAX_MS)
+    net.nextProbeAt = now + net.probeEvery
+    return false
+  } finally {
+    net.probing = false
+  }
+}
+// What the band points at the doctor for: a version this session should leave, a broker error
+// the edge has not recovered from, or a network out for ten minutes. A short outage, a wake and
+// a failure that has since recovered say nothing: the edge repairs those itself.
+export function doctorHint(now: number): string | null {
+  const behind = staleness(freshness)
+  if (behind) return behind.kind === 'restart' ? `/reload-plugins to load ${behind.version}` : `${behind.version} available: /needs-attention update`
+  const lastOk = Math.max(edgeDiag.listenAt, edgeDiag.publishAt)
+  if (edgeDiag.error && edgeDiag.errorAt > lastOk && !isNetworkFailure(edgeDiag.error)) return 'broker error'
+  if (edgeState.server && net.offlineSince && now - net.offlineSince > 600_000) return 'broker offline'
+  return null
+}
+
+// A broker call failed: hold every call while the network is out, else back off 60 s.
+export function brokerFailed($: any, now: number, err: unknown, what: string) {
+  noteError(now, err)
+  if (isNetworkFailure(err)) goOffline($, now, `${what}: ${String((err as any)?.message ?? err).slice(0, 80)}`)
+  else {
+    edgeState.quietUntil = now + 60_000
+    dlog($, `needs-attention: broker ${what} failed, retrying in 60s: ${String(err).slice(0, 160)}`)
+  }
+}
+export const pushed = new Map<string, string>()
+// The broker's marker is an optional string: leave it out rather than send null.
+export const withMarker = (m: string | null | undefined) => (m ? { marker: m } : {})
+// $.mcp.call has no timeout of its own. Over a socket that died while the Mac slept, a call hangs
+// until Claude Code gives up minutes later, holds `listening` the whole time and then posts the
+// failure into the conversation. Racing it fails it as "timed out" (a network failure, which
+// pauses the edge and starts the probe) long before that. The call itself cannot be cancelled.
+export const EDGE_CALL_TIMEOUT_MS = 15_000
+export async function edgeCall($: any, tool: string, args: Record<string, unknown>) {
+  if (!edgeState.server) return null
+  const timeout = $.clock.sleep(EDGE_CALL_TIMEOUT_MS).then(() => { throw new Error(`${tool}: timed out after ${EDGE_CALL_TIMEOUT_MS / 1000}s`) })
+  timeout.catch(() => {})
+  const r: any = await trace.timed<any>(`broker: ${tool}`, () => Promise.race([$.mcp.call(edgeState.server!, tool, args), timeout]))
+  const text = (r?.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('')
+  if (r?.isError) throw new Error(`${tool}: ${text.slice(0, 200)}`)
+  return text ? JSON.parse(text) : {}
+}
+// After a sync: send this lane's asks whose state changed since they were last sent. The broker
+// keeps nothing worth keeping, so every open ask is sent again every ten minutes too, in case it
+// was reset.
+export async function brokerPublish($: any, now: number, host: EdgeHost) {
+  const { lane, requests: lastRequests } = host
+  if (!edgeState.server || net.offlineSince || now < edgeState.quietUntil) return
+  // Every ten minutes every open ask is sent again: mark them unsent rather than forget them, so
+  // one that closes meanwhile is still known to have been sent.
+  if (now - lastResend > RESEND_MS) { for (const id of pushed.keys()) pushed.set(id, ''); lastResend = now }
+  const mine = lastRequests.filter(r => r.origin_lane === lane && !r.local)
+  const stamp = (r: NkRequest) => `${r.rev}:${r.state}`
+  const changed = mine.filter(r => pushed.get(r.id) !== stamp(r)).map(r => r.id)
+  // A sync lists open cards only: one that was sent and has since closed drops out of it, so
+  // send its final state from the store, once.
+  const gone = [...pushed.keys()].filter(id => !mine.some(r => r.id === id))
+  if (!changed.length && !gone.length) return
+  const out = await ledger($, 'broker-asks', { lane, ids: [...changed, ...gone] })
+  for (const rec of out.records ?? []) {
+    await edgeCall($, 'edge_put_ask', { ask: rec })
+    edgeDiag.publishAt = now
+    edgeDiag.published++
+    const id = [...changed, ...gone].find(i => rec.id.endsWith(`-${i}`))
+    if (!id) continue
+    const local = mine.find(r => r.id === id)
+    if (local) pushed.set(id, stamp(local))
+    else pushed.delete(id)
+  }
+  // An id the store no longer has is not sent again.
+  for (const id of gone) if (!(out.records ?? []).some((rec: any) => rec.id.endsWith(`-${id}`))) pushed.delete(id)
+}
+export async function brokerListen($: any, now: number, host: EdgeHost) {
+  const { lane, requests: lastRequests, busy: isBusy } = host
+  if (!edgeState.server || listening || isBusy || net.offlineSince || now < edgeState.quietUntil) return
+  const open = lastRequests.filter(r => r.origin_lane === lane && !r.local && (r.state === 'awaiting_human' || r.state === 'deferred'))
+  if (!open.length) return
+  const waitedMs = now - Math.min(...open.map(r => Date.parse(r.created_at) || now))
+  if (now - lastListen < (waitedMs > 600_000 ? LISTEN_SLOW_MS : LISTEN_MS)) return
+  lastListen = now
+  listening = true
+  try {
+    const res = await edgeCall($, 'edge_answers', { sessionId: await $.session.id(), ...withMarker(await markerOf($)) })
+    edgeDiag.listenAt = now
+    edgeDiag.listens++
+    edgeDiag.known = Array.isArray(res?.known) ? res.known : null
+    edgeDiag.answers += (res?.answers ?? []).length
+    // An ask the broker no longer knows is sent again on the next sync.
+    if (Array.isArray(res?.known))
+      for (const r of open) if (!res.known.includes(`na-${edgeState.install}-${r.id}`)) pushed.delete(r.id)
+    for (const a of res?.answers ?? []) await applyBrokerAnswer($, a, host)
+  } catch (err) {
+    brokerFailed($, now, err, 'check')
+  } finally {
+    listening = false
+  }
+}
+// Fits while the ask is still open here. Typing into the session closes its turn-end cards
+// locally ('answered-here') and moves them on at the broker, so that is what makes an answer
+// stale. The message count is not compared: a restart or resume reads the conversation back with
+// a different count although nobody typed, which refused current answers.
+export function brokerAnswerFits(r: NkRequest | undefined) {
+  return !!r && (r.state === 'awaiting_human' || r.state === 'deferred')
+}
+export async function applyBrokerAnswer($: any, a: any, host: EdgeHost) {
+  const { requests: lastRequests } = host
+  const localId = String(a.askId ?? '').slice(`na-${edgeState.install}-`.length)
+  const r = lastRequests.find(x => x.id === localId)
+  const marker = await markerOf($)
+  let result: 'delivered' | 'stale' = 'stale'
+  if (brokerAnswerFits(r)) {
+    const res = await aq($, 'respond', { id: localId, rev: r!.rev, response: a.response, text: a.text, via: typeof a.via === 'string' ? a.via : 'broker' })
+    if (res.ok) result = 'delivered'
+  }
+  edgeDiag[result]++
+  await edgeCall($, 'edge_ack', { answerId: a.answerId, result, ...withMarker(marker) }).catch(() => {})
+  if (result === 'delivered') host.onDelivered()
+}

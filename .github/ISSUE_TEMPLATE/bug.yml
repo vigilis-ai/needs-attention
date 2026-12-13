@@ -1,0 +1,24 @@
+name: Bug
+description: Something the mod does wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "`claude --version`, the mod's version (in .claude-plugin/plugin.json) and `node --version`"
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: Leave out anything private from your cards or sessions. A security problem goes through private reporting, not here.
