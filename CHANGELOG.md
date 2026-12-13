@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 — 2026-12-13
+
+Codex hooks (`codex/hook.mjs`, `codex/hooks.json`), once you trust them in Codex. Answers reach a
+Codex thread at its start, with your prompt, after a tool call, or keep the turn going when they
+arrive as it ends. An action card closes when the agent reruns its check and it passes, read from
+the exit code Codex records for the call. With `auto_cards`, a turn that ends on a question
+becomes a card, and typing your answer in the session closes it. The hooks and the MCP server
+hold a thread's lane together (`codex/lane.mjs`). The end-of-turn brief prompt and the
+credential hint move to `store/tools.mjs`, shared with the Claude Code host.
+
 ## 1.1.0 — 2026-12-13
 
 Codex sessions can use the queue. A Codex plugin (`.codex-plugin/`, `codex/mcp.mjs`) gives Codex

@@ -23,10 +23,10 @@ Acknowledge the card in the pane, and check that the session receives the answer
 
 Codex sessions can post to the same queue. Install this repository as a Codex plugin from a local marketplace (a folder whose `.agents/plugins/marketplace.json` lists it), then `codex plugin add needs-attention@<marketplace>`. Codex agents get `attention_publish`, `attention_status` and `attention_resolve`; each Codex thread is a lane of its own, named after its folder and thread id, or `AQ_LANE`.
 
-- **You answer in Claude Code.** Codex has no pane: Codex cards show under **All lanes** in the pane of any Claude Code session, or reach you through a broker.
-- **Answers arrive with the agent's next call.** The answer comes back in the result of the thread's next Needs Attention call. The tool descriptions tell the agent to call `attention_status` at the start of each turn and before it finishes. Nothing wakes an idle Codex thread.
+- **Trust the hooks.** Codex runs a plugin's hooks only after you review and trust them, and again after each update. With them, answers reach the thread when it starts and with your next prompt, after a tool call during a turn, or keep the turn going when they arrive as it ends; an action card closes when the agent reruns its check and it passes (read from the exit code in Codex's record of the session); with `"auto_cards": true` a turn that ends on a question becomes a card, and typing your answer in the session closes it. Without them, answers wait for the agent's next Needs Attention call and an action is withdrawn rather than closed on its check.
+- **You answer in Claude Code.** Codex has no pane: Codex cards show under **All lanes** in the pane of any Claude Code session, or reach you through a broker. Nothing wakes an idle Codex thread; an answer waits for its next turn.
 - **Approvals stay Codex's.** `attention_status` is pre-approved. `attention_publish` and `attention_resolve` ask as any MCP tool does, unless you approve them in your Codex config. `codex exec` cannot ask, so it refuses them.
-- **Not yet in Codex:** end-of-turn cards, the status line, the commands, and closing an action card on its check: a Codex agent withdraws an action once it is handled. These need Codex hooks, which come in a later release.
+- **Not in Codex:** the status line and the `/needs-attention` commands.
 
 ## What agents get
 

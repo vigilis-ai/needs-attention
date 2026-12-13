@@ -221,7 +221,7 @@ test('a failed call leaves the waiting answers for the next call', async () => {
   assert.equal(next.data.answers?.length, 1)
 })
 
-test('an action\'s answer tells the agent to withdraw after its check, not that the check closes it', async () => {
+test('an action\'s answer says how a check closes it in Codex, and when to withdraw instead', async () => {
   const s = server()
   const { data: pub } = await s.call('attention_publish', {
     kind: 'action', title: 'Login expired', ask: 'Log in again.', blocked: 'deploy', continues: 'tests',
@@ -229,5 +229,5 @@ test('an action\'s answer tells the agent to withdraw after its check, not that 
   })
   aq('respond', { id: pub.id, rev: aq('list').requests.find(r => r.id === pub.id).rev, response: 'done', via: 'pane' })
   const { data } = await s.call('attention_status')
-  assert.match(data.answers[0], /In Codex the check is not observed: once it passes, call attention_resolve with withdraw: true/)
+  assert.match(data.answers[0], /In Codex: rerun the check alone in the foreground with your shell tool\. With the Needs Attention hooks trusted, a passing run closes this card; if attention_status still lists it afterwards, the hooks are not running: call attention_resolve with withdraw: true/)
 })

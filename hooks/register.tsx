@@ -22,7 +22,7 @@ import type { NkRequest, NkSnapshot, NkLane } from '../types'
 import { endingTail, missedCardOf, notAReply, parseBriefLine, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
 import type { TurnEndCard } from './detect.ts'
 import * as trace from './trace.ts'
-import { publishSchema } from '../store/tools.mjs'
+import { AUTH_FAILURE, AUTH_HINT, briefPrompt, publishSchema } from '../store/tools.mjs'
 import { edge as EDGE } from '../edges/active.mjs'
 import * as diag from './diag.ts'
 import { dismissNote, matchDismiss, parseDismissArgs } from './dismiss.ts'
@@ -597,13 +597,7 @@ const describeEvery = (every: number) => `read every ${every / 1000}s${every ===
 // A turn that ends on a question can carry its own brief in one line (asked for in the system
 // prompt when auto_cards is on), e.g.
 // **Decision:** Ship 0.10.8? · **Options:** Go ahead; Wait · **Recommend:** Go ahead · **Impact:** prod, reversible · **Stage:** late · **Type:** ops
-const BRIEF_PROMPT =
-  'Needs Attention: when you end a turn with a question the user must answer before you can continue, finish with one line in this form, ' +
-  'so it becomes a card the user can answer from anywhere: ' +
-  '**Decision:** <the question> · **Options:** <option>; <option> · **Recommend:** <option> · **Impact:** <local|repo|prod|customer>, <reversible|irreversible> · ' +
-  '**Stage:** <early|mid|late> · **Type:** <bugfix|feature|design|ops|security|research|docs>' +
-  (WORLD.briefLinks ? ` · **Links:** <${WORLD.briefLinks}>. Leave Links out when no id is known, and leave` : '. Leave') +
-  ' the whole line out when the turn does not end on such a question.'
+const BRIEF_PROMPT = briefPrompt(WORLD)
 // Cards are plain text: no markdown emphasis or code ticks.
 
 // With the broker on, Claude Code posts a failed edge call into the conversation as a background
@@ -613,9 +607,6 @@ export const EDGE_PROMPT =
   'Needs Attention broker: a background task notification about a failed edge_* call on the Needs Attention connector ' +
   '(edge_answers, edge_put_ask, edge_moved_on, edge_ack) is this mod checking for answers, not your work, and it retries by itself. ' +
   'Do not investigate it or change course for it. Tell the user once, in one line, that /needs-attention doctor shows what the broker edge is doing and what to do next if anything, then carry on.'
-
-const AUTH_FAILURE =
-  /ExpiredToken|RequestExpired|security token included in the request is (expired|invalid)|InvalidClientTokenId|SSO session[^\n]*(expired|invalid)|Token has expired|MFA (session|token)[^\n]*(expired|required)|UnrecognizedClientException/i
 
 const normalize = (c: string) => String(c ?? '').trim().replace(/[ \t]+/g, ' ')
 
@@ -1735,11 +1726,7 @@ export const register: Register = on => {
       }
     }
     if (failed && AUTH_FAILURE.test(String(r.text ?? ''))) {
-      const hint =
-        'needs-attention: this failure looks like an expired or missing credential. If it blocks your task, publish an action request now with ' +
-        'attention_publish (dedupe_key like "aws-mfa:<profile>", verify_command = the one read-only command that failed), ask the user to refresh it in ' +
-        'their own terminal (never ask for codes), then continue independent work instead of retrying.'
-      return { ...r, context: [...(r.context ?? []), hint] }
+      return { ...r, context: [...(r.context ?? []), AUTH_HINT] }
     }
     return r
   }).catch(($, e, next) => next(e))

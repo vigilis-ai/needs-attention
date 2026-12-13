@@ -35,3 +35,22 @@ export const publishSchema = WORLD => ({
     } : {}),
   },
 })
+
+// A turn that ends on a question can carry its own brief in one line, asked for in the agent's
+// context when the profile's auto_cards is on (hooks/detect.ts parseBriefLine reads it), e.g.
+// **Decision:** Ship 0.10.8? · **Options:** Go ahead; Wait · **Recommend:** Go ahead · **Impact:** prod, reversible · **Stage:** late · **Type:** ops
+export const briefPrompt = WORLD =>
+  'Needs Attention: when you end a turn with a question the user must answer before you can continue, finish with one line in this form, ' +
+  'so it becomes a card the user can answer from anywhere: ' +
+  '**Decision:** <the question> · **Options:** <option>; <option> · **Recommend:** <option> · **Impact:** <local|repo|prod|customer>, <reversible|irreversible> · ' +
+  '**Stage:** <early|mid|late> · **Type:** <bugfix|feature|design|ops|security|research|docs>' +
+  (WORLD.briefLinks ? ` · **Links:** <${WORLD.briefLinks}>. Leave Links out when no id is known, and leave` : '. Leave') +
+  ' the whole line out when the turn does not end on such a question.'
+
+// A failed command whose output looks like an expired or missing credential.
+export const AUTH_FAILURE =
+  /ExpiredToken|RequestExpired|security token included in the request is (expired|invalid)|InvalidClientTokenId|SSO session[^\n]*(expired|invalid)|Token has expired|MFA (session|token)[^\n]*(expired|required)|UnrecognizedClientException/i
+export const AUTH_HINT =
+  'needs-attention: this failure looks like an expired or missing credential. If it blocks your task, publish an action request now with ' +
+  'attention_publish (dedupe_key like "aws-mfa:<profile>", verify_command = the one read-only command that failed), ask the user to refresh it in ' +
+  'their own terminal (never ask for codes), then continue independent work instead of retrying.'
