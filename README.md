@@ -1,6 +1,6 @@
 # Needs Attention
 
-A Claude Code mod for people who run many Claude Code sessions at once. When a session needs a person (a decision, a go-ahead, a login only you can do), it posts a card to one queue that every session on the machine shares. You answer from a pane beside the chat in any session, and the answer reaches the session that asked. An action card ("refresh your login") closes only after the session reruns its check and it passes.
+A Claude Code mod for people who run many Claude Code sessions at once, with a plugin that lets Codex sessions use the same queue. When a session needs a person (a decision, a go-ahead, a login only you can do), it posts a card to one queue that every session on the machine shares. You answer from a pane beside the chat in any session, and the answer reaches the session that asked. An action card ("refresh your login") closes only after the session reruns its check and it passes.
 
 It runs only on your machine: the queue is a local SQLite file, and nothing is sent anywhere unless you turn on a sink or a broker (below).
 
@@ -18,6 +18,15 @@ Type `/needs-attention` to open the pane. Then paste this into the session:
 > Publish one synthetic check-in titled "Needs Attention trial" using `attention_publish`. Ask me to acknowledge that I can see the card. Nothing real is blocked. When the acknowledgement arrives, call `attention_resolve` for that request. Do not change any files.
 
 Acknowledge the card in the pane, and check that the session receives the answer and closes its side.
+
+## Codex
+
+Codex sessions can post to the same queue. Install this repository as a Codex plugin from a local marketplace (a folder whose `.agents/plugins/marketplace.json` lists it), then `codex plugin add needs-attention@<marketplace>`. Codex agents get `attention_publish`, `attention_status` and `attention_resolve`; each Codex thread is a lane of its own, named after its folder and thread id, or `AQ_LANE`.
+
+- **You answer in Claude Code.** Codex has no pane: Codex cards show under **All lanes** in the pane of any Claude Code session, or reach you through a broker.
+- **Answers arrive with the agent's next call.** The answer comes back in the result of the thread's next Needs Attention call. The tool descriptions tell the agent to call `attention_status` at the start of each turn and before it finishes. Nothing wakes an idle Codex thread.
+- **Approvals stay Codex's.** `attention_status` is pre-approved. `attention_publish` and `attention_resolve` ask as any MCP tool does, unless you approve them in your Codex config. `codex exec` cannot ask, so it refuses them.
+- **Not yet in Codex:** end-of-turn cards, the status line, the commands, and closing an action card on its check: a Codex agent withdraws an action once it is handled. These need Codex hooks, which come in a later release.
 
 ## What agents get
 
@@ -63,6 +72,7 @@ Keep your own layer in its own folder, point the three `active.mjs` files at it,
 
 ```bash
 node --test store/*.test.mjs      # the store
+node --test codex/*.test.mjs      # the Codex host
 claude plugin test .              # the hooks, the pane and detection
 ```
 

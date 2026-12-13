@@ -1,0 +1,37 @@
+// The attention_publish input schema, shared by every host (hooks/register.tsx for Claude Code,
+// codex/mcp.mjs for Codex), so the two cannot drift. The links field follows the active world.
+export const publishSchema = WORLD => ({
+  type: 'object',
+  required: ['kind', 'title', 'ask', 'blocked', 'continues', 'defer_consequence'],
+  properties: {
+    kind: { enum: ['action', 'decision', 'checkin'], description: 'action: the user must do something (e.g. refresh MFA). decision: the user must choose. Approval cards are disabled until participant binding is fixed. checkin: optional FYI.' },
+    title: { type: 'string', description: 'One line, e.g. "AWS MFA session expired (profile dev)"' },
+    ask: { type: 'string', description: 'Exactly what the user must do or answer. For credentials: ask the user to refresh in their own terminal; never ask for codes or secrets.' },
+    blocked: { type: 'string', description: 'What is blocked for you until this is handled' },
+    continues: { type: 'string', description: 'What you will keep doing meanwhile' },
+    defer_consequence: { type: 'string', description: 'What happens if the user defers' },
+    task_ref: { type: 'string', description: 'Related project task (e.g. a bead id), if any' },
+    dedupe_key: { type: 'string', description: 'Stable key for a shared blocker so several lanes share one card, e.g. "aws-mfa:<profile>". Only same-kind requests merge. Approval cards are disabled.' },
+    self_check: { type: 'string', description: "Optional: how the user can confirm the fix themselves before pressing Done, especially where an easy check misleads, e.g. \"YouTube working doesn't prove backend reachability; open ipv4.google.com\". No secrets." },
+    verify_command: { type: 'string', description: 'action only (required): ONE simple read-only command whose exit status shows the capability works, e.g. "aws sts get-caller-identity --profile x". No pipes, ;, &&, ||, redirections, $(), comments or wrappers like bash -c / echo.' },
+    options: { type: 'array', items: { type: 'string' }, description: 'decision only: the choices' },
+    supersedes: { type: 'string', description: 'id of an earlier request of yours this one replaces' },
+    ask_type: { enum: ['go-ahead'], description: "decision only: set when you are asking for a yes to go ahead as you proposed; the card gets a one-press Go ahead (and Reply for anything else)." },
+    situation: { type: 'string', description: 'Brief, up to 600 characters: what you were doing and how far you got, so the person can decide without opening this session. No secrets.' },
+    recommendation: { type: 'string', description: 'The option you recommend (normally one of options), one line.' },
+    confidence: { enum: ['low', 'med', 'high'], description: 'How sure you are of the recommendation.' },
+    stage: { enum: ['early', 'mid', 'late'], description: 'How far through the work: early (direction still open), mid, late (finishing or shipping).' },
+    impact: { enum: ['local', 'repo', 'prod', 'customer'], description: 'What the decision touches: this machine, the repo, production, or customers.' },
+    reversible: { type: 'boolean', description: 'Whether the outcome can be undone cheaply.' },
+    work_type: { enum: ['bugfix', 'feature', 'design', 'ops', 'security', 'research', 'docs'], description: 'The kind of work that waits.' },
+    domain: { enum: ['development', 'release-ops', 'product-design', 'security', 'comms', 'business'], description: 'Optional: what kind of work waits. development: code, tests, architecture. release-ops: builds, deploys, stores, infrastructure, credentials. product-design: what a person sees or how it behaves. security: access, identity, data exposure. comms: posts, emails, announcements. business: priorities, customers, pricing, scope.' },
+    ...(WORLD.kinds.length ? {
+      links: {
+        type: 'object',
+        description: `Optional: what the blocked work belongs to${WORLD.linksNote ? `, ${WORLD.linksNote}` : ''}. Ids or short "id title" strings only; no secrets, no ask text.`,
+        properties: Object.fromEntries(WORLD.kinds.map(k => [k.key, { type: 'array', items: { type: 'string' }, ...(k.describe ? { description: k.describe } : {}) }])),
+        additionalProperties: false,
+      },
+    } : {}),
+  },
+})

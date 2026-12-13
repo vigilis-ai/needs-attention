@@ -27,7 +27,7 @@ jobs:
           node-version: '24'
 
       - name: Store tests
-        run: node --test store/*.test.mjs
+        run: node --test store/*.test.mjs codex/*.test.mjs
 
       - name: Install Claude Code
         run: npm install --global @anthropic-ai/claude-code@2.1.346

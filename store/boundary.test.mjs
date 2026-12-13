@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 
 const MOD = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SELECTORS = ['world/active.mjs', 'sinks/active.mjs', 'edges/active.mjs']
-const CORE = ['hooks', 'types', 'tests', 'store', 'world', 'sinks', 'edges', 'bin', 'examples']
+const CORE = ['hooks', 'codex', 'types', 'tests', 'store', 'world', 'sinks', 'edges', 'bin', 'examples']
 
 function* files(dir) {
   for (const name of readdirSync(dir)) {
