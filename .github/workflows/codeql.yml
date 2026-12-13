@@ -1,7 +1,8 @@
 name: CodeQL
 
 # Code scanning for the JavaScript and TypeScript, on every push, pull request and Monday.
-# Findings show under Security → Code scanning.
+# Findings show under Security → Code scanning, and on main each also gets a public issue labelled
+# code-scanning (.github/scripts/track-code-scanning.py) that closes when the alert is fixed or dismissed.
 
 on:
   push:
@@ -30,3 +31,22 @@ jobs:
           build-mode: none
 
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+
+  issues:
+    # Not on pull requests: a fork's can't write issues, and a finding only counts once it is on main.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: analyze
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      security-events: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Update issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/track-code-scanning.py
