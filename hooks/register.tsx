@@ -1510,6 +1510,7 @@ async function renderPane($: any, e: any) {
     <Box flexDirection="column">
       <Text>
         <Text bold>Needs Attention</Text>
+        {freshness.running && <Text dimColor>{` ${freshness.running}`}</Text>}
         <Text dimColor> · </Text>
         <Text color={waiting ? 'yellow' : 'green'}>{`${waiting} awaiting you · ${open.length} open`}</Text>
         {gone.length > 0 && <Text color="magenta">{` · ${gone.length} from sessions not seen for a day`}</Text>}

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0 — 2026-12-15
+
+The pane header shows the version of the plugin the session is running (`Needs Attention 1.2.0`), read from
+its manifest, so you can tell at a glance whether a session has loaded a new build. A dev copy with no
+version in its manifest shows none.
+
 ## 1.2.0 — 2026-12-13
 
 Codex hooks (`codex/hook.mjs`, `codex/hooks.json`), once you trust them in Codex. Answers reach a
