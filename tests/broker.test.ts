@@ -82,6 +82,17 @@ test('typing into the session moves its open asks on with a marker no ask carrie
   expect(args.marker).toMatch(/^typed-\d+$/)
 })
 
+test('a reply that leaves an older question open does not move it on at the broker; a question back moves nothing', async ($, on) => {
+  const f = fixture(on, { cards: [card(), card({ id: 'nk-c', title: 'Delete the old branches?', ask: 'Delete the old branches?', created_at: '2026-11-20T10:05:00Z' })] })
+  await start($, f)
+  await ($ as any).prompt.submit({ text: 'why?', origin: { kind: 'composer' } })
+  expect(f.cmds('answered-here')).toEqual([])
+  await ($ as any).prompt.submit({ text: 'yes', origin: { kind: 'composer' } })
+  await f.clock.advance(100)
+  expect(f.cmds('answered-here').map(a => a.ids)).toEqual([['nk-c']])
+  expect(f.http.some(h => h.tool === 'edge_moved_on')).toBe(false)
+})
+
 test('an ask that closes drops out of the sync, and its final state is sent once', async ($, on) => {
   const cards = [card()]
   const f = fixture(on, { cards })

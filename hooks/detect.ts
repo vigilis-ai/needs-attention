@@ -313,6 +313,63 @@ export function notAReply(text: string): boolean {
   return SHELL_LINE.test(t) || /^(~|\.{0,2}\/|https?:\/\/)\S+$/.test(t)
 }
 
+// What the person typed into a session with an end-of-turn card open (docs/scenarios.md, S1–S3).
+// 'question': they only asked something ("why?", "what are the 3 ideas?"), so the decision is still
+// theirs and the card stays open. 'answer': anything else, which settles the question the turn
+// ended on. 'none': not a reply at all. A reply that starts with a yes or a no, or names one of the
+// card's options, is an answer even when the rest of it asks something.
+const YES_NO = /^\W*(y|yes|yep|yeah|yup|no|nope|ok|okay|sure|go|agreed?|approved?|please|sounds good|do (it|that|this|both|all))\b/i
+const ASKS = /^\W*(and |but |so |sorry,? |wait,? |hmm,? )*((what|why|how|which|where|who)('s|s)?( \w+)? (is|are|was|were|do|does|did|would|will|can|could|should|has|have|happens|about|else)\b|(what's|whats|how's|who's|where's)\b|why\W*$|(can|could) you (explain|clarify|elaborate)\b|I (don't|do not) (understand|follow|get)\b)/i
+export function replyKind(text: string, options: string[] = []): 'none' | 'question' | 'answer' {
+  if (!(text ?? '').trim() || notAReply(text)) return 'none'
+  const t = text.replace(/<pasted_content\b[\s\S]*?(<\/pasted_content[^>]*>|$)/g, ' ').replace(/https?:\/\/\S+/g, ' ').trim()
+  if (!t || YES_NO.test(t)) return 'answer'
+  const low = t.toLowerCase()
+  if (options.some(o => o.trim().length > 2 && low.includes(o.trim().toLowerCase()))) return 'answer'
+  const parts = t.split(/(?<=[.!?])\s+|\n+/).map(x => x.trim()).filter(x => /[A-Za-z0-9]/.test(x))
+  return parts.length && parts.every(x => /\?\W*$/.test(x) || ASKS.test(x)) ? 'question' : 'answer'
+}
+
+// Whether a new end-of-turn question is the one an open card already asks, put again or reworded.
+// Only then does it replace that card; a different question gets a card beside it (S7). Compared on
+// the words that name the work. A title with too few of them ("Should I go ahead?") is compared on
+// its whole text, and when that names nothing either, the newer one replaces it.
+const COMMON = new Set(('about after again also another anything because been before being both could does doing done each every first from give have here into just keep know like make more most much need next once only other over please ready same shall should some still than that them then there these they this those through until want well were what when where which while will with without would your yours ' +
+  'ahead build start decision question').split(' '))
+const namingWords = (t: string) => new Set((stripMd(t).toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? []).filter(w => (w.length > 3 || /\d/.test(w)) && !COMMON.has(w)))
+export function sameQuestion(open: { title: string; ask?: string | null }, next: { title: string; ask?: string | null }): boolean {
+  let was = namingWords(open.title)
+  if (was.size < 2) was = namingWords(`${open.title} ${open.ask ?? ''}`)
+  if (was.size < 2) return true
+  const now = namingWords(`${next.title} ${next.ask ?? ''}`)
+  return [...was].filter(w => now.has(w)).length / was.size >= 0.5
+}
+
+type OpenCard = { id: string; title: string; ask?: string | null; options?: string[] | null; created_at?: string }
+const newestFirst = <T extends OpenCard>(open: T[]) => open.map((r, i) => ({ r, i })).sort((a, b) => (b.r.created_at ?? '').localeCompare(a.r.created_at ?? '') || b.i - a.i).map(x => x.r)
+// The open end-of-turn card a new question replaces, if any.
+export const replacedBy = <T extends OpenCard>(open: T[], next: { title: string; ask?: string | null }): T | undefined =>
+  newestFirst(open).find(r => sameQuestion(r, next))
+// What a typed reply does to the session's open end-of-turn cards: an answer closes the one the
+// person was looking at, the newest. The others it leaves are set aside (the store notes it on
+// them): the person has answered past them, so no later reply closes one by accident. Only an answer
+// to the card itself, a dismissal, the agent (leftNote) or the same question asked again does.
+export const SET_ASIDE = 'left open: a later question was answered first'
+export function settledBy<T extends OpenCard & { note?: string | null }>(open: T[], text: string): { close: T[]; left: T[] } {
+  const sorted = newestFirst(open)
+  const aside = sorted.filter(r => r.note === SET_ASIDE)
+  const [current, ...older] = sorted.filter(r => r.note !== SET_ASIDE)
+  const kind = replyKind(text, current?.options ?? [])
+  if (kind === 'none') return { close: [], left: [] }
+  return current && kind === 'answer' ? { close: [current], left: [...older, ...aside] } : { close: [], left: aside }
+}
+// Told to the agent with the reply, so it can clear an older question the reply settled in passing.
+export const leftNote = (left: { id: string; title: string }[]) => left.length
+  ? 'Needs Attention: the user has not answered these earlier questions from this session:\n' +
+    left.slice(0, 5).map(r => `- ${r.id}: ${r.title}`).join('\n') +
+    '\nIf their message settles one, or the work has made it moot, call attention_resolve with its id, withdraw: true and a note saying how. Leave the others open; do not ask them again unless you are blocked.'
+  : ''
+
 // The /needs-attention subcommands, and the near-misses each one answers to.
 export const SUBCOMMANDS = ['missed', 'dismiss', 'review', 'stats', 'insights', 'pause', 'resume', 'doctor', 'trace', 'update'] as const
 const ALIASES: Record<string, (typeof SUBCOMMANDS)[number]> = { missing: 'missed', miss: 'missed', reviews: 'review', debug: 'trace', timings: 'trace', perf: 'trace', profile: 'trace', upgrade: 'update', reload: 'update' }

@@ -46,7 +46,7 @@ test('answered from the queue: delivered as the answer to the question, then clo
   const { id } = pub()
   assert.equal(aq('respond', { id, rev: 1, response: 'reply', text: 'Go ahead' }).ok, true)
   const [d] = aq('pending', { lane: 'web' }).deliveries
-  assert.match(d.message, /answered, from their queue, the question you ended your last turn with/)
+  assert.match(d.message, /answered, from their queue, the question you ended a turn with/)
   assert.match(d.message, /"Go ahead"/)
   assert.match(d.message, /no need to call attention_resolve/)
   aq('delivered', { id, lane: 'web', rev: d.rev, session: 's' })
@@ -74,6 +74,16 @@ test('answered in the session: open turn-end cards of the lane close with the ti
   assert.equal(aq('pending', { lane: 'web' }).deliveries.length, 0, 'nothing is delivered back into the session')
   assert.equal(card(other.id).state, 'awaiting_human')
   assert.equal(card(agent.id).state, 'awaiting_human')
+})
+
+test('a reply that settles one card leaves the others open, noted, and answerable from the queue', () => {
+  const a = pub({ title: 'Export as CSV?' }).id, b = pub({ title: 'Delete the old branches?' }).id
+  assert.deepEqual(aq('answered-here', { lane: 'web', ids: [b], aside: 'left open' }).closed, [b])
+  assert.equal(card(b).state, 'resolved')
+  assert.equal(card(a).state, 'awaiting_human')
+  assert.equal(card(a).note, 'left open')
+  assert.equal(aq('respond', { id: a, rev: card(a).rev, response: 'reply', text: 'CSV is fine' }).ok, true)
+  assert.match(aq('pending', { lane: 'web' }).deliveries[0].message, /CSV is fine/)
 })
 
 test('profile auto_cards must be a boolean and is returned with the profile', () => {

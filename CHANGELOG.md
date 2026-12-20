@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Two ways an end-of-turn card was lost are fixed, in Claude Code and Codex. A question typed back
+("why?") no longer closes the card as answered: the decision stays open until you answer it. A new
+question replaces an open card only when it asks the same thing; a different one gets its own card,
+an answer closes the newest, and the agent is told which older ones are still unanswered.
+`docs/scenarios.md` sets out how sessions and people hand work back and forth and what should happen
+in each case, and invented conversations in `tests/samples/scenarios.mjs` play them through both
+hosts.
+
 ## 1.3.0 — 2026-12-15
 
 The pane header shows the version of the plugin the session is running (`Needs Attention 1.2.0`), read from

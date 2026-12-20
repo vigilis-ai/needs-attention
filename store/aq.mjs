@@ -304,8 +304,8 @@ function message(r) {
   const note = r.response_text ? ` the user's note: "${r.response_text}".` : ''
   if (r.source === 'turn-end')
     return r.response === 'defer'
-      ? `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user saw the question you ended your last turn with ("${r.title}") in their queue and DEFERRED it.${note} Continue with anything that does not depend on it. No need to call attention_resolve.`
-      : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered, from their queue, the question you ended your last turn with ("${r.title}"): "${r.response_text ?? ''}". Carry on from their answer. This card was posted for you; it closes by itself, no need to call attention_resolve.`
+      ? `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user saw the question you ended a turn with ("${r.title}") in their queue and DEFERRED it.${note} Continue with anything that does not depend on it. No need to call attention_resolve.`
+      : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered, from their queue, the question you ended a turn with ("${r.title}"): "${r.response_text ?? ''}". Carry on from their answer. This card was posted for you; it closes by itself, no need to call attention_resolve.`
   const ack = ` When you have acted on it, call attention_resolve with id ${r.id}.`
   if (r.response === 'defer')
     return (
@@ -715,9 +715,17 @@ const commands = {
     return tx(db, () => {
       const owned = ownershipProblem(db, a.lane, a.token)
       if (owned) return { ok: false, error: owned }
-      const rows = db.prepare(`SELECT * FROM requests WHERE origin_lane = ? AND source = 'turn-end' AND ${OPEN}
+      const open = db.prepare(`SELECT * FROM requests WHERE origin_lane = ? AND source = 'turn-end' AND ${OPEN}
                                AND (response IS NULL OR response = 'defer')`).all(a.lane)
+      // ids: the cards the reply settled; the lane's others stay open, noted as answered past
+      // (hooks/detect.ts settledBy). Without ids, every open one closes.
+      const rows = Array.isArray(a.ids) ? open.filter(r => a.ids.includes(r.id)) : open
       const t = now()
+      if (rows.length && a.aside) for (const r of open) {
+        if (rows.includes(r) || r.note === a.aside) continue
+        db.prepare('UPDATE requests SET note = ?, updated_at = ? WHERE id = ?').run(String(a.aside).slice(0, 200), t, r.id)
+        event(db, r.id, a.lane, 'set_aside', {})
+      }
       for (const r of rows) {
         db.prepare(`UPDATE requests SET response = 'reply', response_text = '(answered in the session)', responded_at = ?,
                     rev = rev + 1, note = 'answered in the session', updated_at = ? WHERE id = ?`).run(t, t, r.id)

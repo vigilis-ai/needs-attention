@@ -43,7 +43,7 @@ Native Claude Code permissions stay the only authorization: the tools run after 
 
 - **The pane.** **This lane** shows the cards of the session you are in, **All lanes** every session's, narrowed by repo if you like. Reply, Go ahead, Done or Defer on each card. Cards from sessions not seen for a day go first and can be dismissed.
 - **Lanes.** A session's lane is its repo and the name you gave the conversation (`/name`), or `AQ_LANE` when launched with one.
-- **Questions at the end of a turn** (`"auto_cards": true`). A turn that ends on a question to you becomes a card by itself. Typing your answer in the session closes it instead. A card that asked you nothing has **Not a question**; a question that raised no card is raised with `/needs-attention missed`.
+- **Questions at the end of a turn** (`"auto_cards": true`). A turn that ends on a question to you becomes a card by itself. Typing your answer in the session closes it instead; asking something back ("why?") leaves it open, and a different question gets a card of its own. A card that asked you nothing has **Not a question**; a question that raised no card is raised with `/needs-attention missed`.
 - **A line above the prompt** (`"status_band": true`): how many cards wait here and across lanes.
 - **Insights** (`/needs-attention stats`): how long your sessions waited on you, on what, and how often you went with the agent's recommendation. Worked out from this machine's queue and transcripts; a small model on your own Claude account judges each reply once, and only its verdict is kept.
 - **Commands:** `/needs-attention pause` and `resume` for one session, `dismiss <id…>`, `doctor`, `trace`.
@@ -76,7 +76,7 @@ node --test codex/*.test.mjs      # the Codex host
 claude plugin test .              # the hooks, the pane and detection
 ```
 
-`tests/samples/` holds invented turn endings, each with the card a person would want and the card detection makes today. A change to detection that alters one fails the tests until you update it.
+[docs/scenarios.md](docs/scenarios.md) sets out how sessions and people hand work back and forth and what should happen in each case; `tests/samples/scenarios.mjs` plays them through both hosts. `tests/samples/turn-endings.mjs` holds invented turn endings, each with the card a person would want and the card detection makes today. A change to detection that alters one fails the tests until you update it.
 
 Both run on every push and pull request, with CodeQL and a gitleaks scan of the history. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 

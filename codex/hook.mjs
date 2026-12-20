@@ -89,12 +89,14 @@ export async function handle(event, input, env = process.env) {
   }
 
   if (event === 'prompt') {
-    const { notAReply } = await import('../hooks/detect.ts')
+    const { settledBy, leftNote, SET_ASIDE } = await import('../hooks/detect.ts')
     const typed = String(input.prompt ?? '')
     // A slash command (/clear, /compact focus on tests) is not an answer to the card.
-    if (typed.trim() && !SLASH_COMMAND.test(typed) && !notAReply(typed)) run('answered-here', { lane: l.lane, token: l.token })
+    // A question back is not one either, and an answer closes only the question it answers.
+    const settled = SLASH_COMMAND.test(typed) ? { close: [], left: [] } : settledBy(openTurnEndCards(l), typed)
+    if (settled.close.length) run('answered-here', { lane: l.lane, token: l.token, ids: settled.close.map(r => r.id), aside: SET_ASIDE })
     if (paused) return null
-    return context('UserPromptSubmit', [...guidance(s.overlay), answersText(deliver(l, s.pending ?? [], [], { via: 'codex-prompt' }))])
+    return context('UserPromptSubmit', [...guidance(s.overlay), leftNote(settled.left), answersText(deliver(l, s.pending ?? [], [], { via: 'codex-prompt' }))])
   }
 
   if (event === 'post-tool') {
@@ -125,15 +127,18 @@ export async function handle(event, input, env = process.env) {
   return null
 }
 
+const openTurnEndCards = l => (l.sync.requests ?? []).filter(r =>
+  r.source === 'turn-end' && r.origin_lane === l.lane && (!r.response || r.response === 'defer') && !CLOSED.includes(r.state))
+
 // A turn that ended on a question, unless the agent published a card itself this turn.
 async function turnEndCard(l, input, text) {
-  const { turnEndCardOf, endingTail, workLinksOf, domainOf } = await import('../hooks/detect.ts')
+  const { turnEndCardOf, endingTail, workLinksOf, domainOf, replacedBy } = await import('../hooks/detect.ts')
   const marker = input.turn_id ? `t:${String(input.turn_id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 58)}` : undefined
   const requests = l.sync.requests ?? []
   if (marker && requests.some(r => r.origin_lane === l.lane && r.marker === marker)) return
   const c = turnEndCardOf(text)
   if (!c) return
-  const open = requests.find(r => r.source === 'turn-end' && r.origin_lane === l.lane && (!r.response || r.response === 'defer') && !CLOSED.includes(r.state))
+  const open = replacedBy(openTurnEndCards(l), c)
   const work = workLinksOf({ brief: c.brief?.links, lane: l.lane, messages: [{ role: 'assistant', text }] })
   const kind = domainOf({ title: c.title, ask: c.ask, lane: l.lane, work_type: c.brief?.work_type })
   const res = run('publish', {
