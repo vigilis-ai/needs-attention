@@ -317,19 +317,21 @@ export function notAReply(text: string): boolean {
 // 'question': they only asked something ("why?", "what are the 3 ideas?"), so the decision is still
 // theirs and the card stays open. 'answer': anything else, which settles the question the turn
 // ended on. 'none': not a reply at all. A reply that starts with a yes or a no, or names one of the
-// card's options, is an answer even when the rest of it asks something. One that ends on a question
-// is a question back: when the two cannot be told apart, the card stays.
-const YES_NO = /^\W*(y|yes|yep|yeah|yup|no|nope|ok|okay|sure|go|agreed?|approved?|please|sounds good|do (it|that|this|both|all))\b/i
-const ASKS = /^\W*(and |but |so |please |sorry,? |wait,? |hmm,? )*((what|why|how|which|where|who)('s|s)?( \w+)? (is|are|was|were|do|does|did|would|will|can|could|should|has|have|happens|about|else)\b|(what's|whats|how's|who's|where's)\b|why\W*$|((can|could) you )?(explain|clarify|elaborate)\b|tell me (what|why|how|which|where|who|more)\b|I (don't|do not) (understand|follow|get)\b)/i
+// card's options as a whole word, is an answer even when the rest of it asks something. One that
+// starts with an acknowledgement ("ok, why is it slow?") or ends on a question is a question back:
+// when the two cannot be told apart, the card stays.
+const YES_NO = /^\W*(y|yes|yep|yeah|yup|no|nope|agreed?|approved?|sounds good|go ahead|go for it|do (it|that|this|both|all))\b/i
+const ASKS = /^\W*(and |but |so |please |sorry,? |wait,? |hmm,? )*((what|why|how|which|where|who)('s|s)?( \w+)? (is|are|was|were|do|does|did|would|will|can|could|should|has|have|happens|about|else)\b|(what's|whats|how's|who's|where's)\b|why\W*$|(what|which|why|how|where|who)(\s+\w+){0,2}\W*$|((can|could) you )?(explain|clarify|elaborate)\b|tell me (what|why|how|which|where|who|more)\b|I (don't|do not) (understand|follow|get)\b)/i
 export function replyKind(text: string, options: string[] = []): 'none' | 'question' | 'answer' {
   if (!(text ?? '').trim() || notAReply(text)) return 'none'
   const t = text.replace(/<pasted_content\b[\s\S]*?(<\/pasted_content[^>]*>|$)/g, ' ').replace(/https?:\/\/\S+/g, ' ').trim()
   if (!t) return 'answer'
   if (/^\W*please\b/i.test(t) && ASKS.test(t)) return 'question'
-  if (YES_NO.test(t)) return 'answer'
-  const low = t.toLowerCase()
+  if (YES_NO.test(t) || /^\W*(sure,?\s+)?why not\W*$/i.test(t)) return 'answer'
+  const words = (s: string) => ` ${s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `
+  const low = words(t)
   // "Go ahead" is every go-ahead card's option, not a choice the words name ("what if we go ahead?").
-  if (!ASKS.test(t) && options.some(o => o.trim().length > 2 && !/^go ahead$/i.test(o.trim()) && low.includes(o.trim().toLowerCase()))) return 'answer'
+  if (!ASKS.test(t) && options.some(o => o.trim().length > 2 && !/^go ahead$/i.test(o.trim()) && words(o).trim() !== '' && low.includes(words(o)))) return 'answer'
   const parts = t.split(/(?<=[.!?])\s+|\n+/).map(x => x.trim()).filter(x => /[A-Za-z0-9]/.test(x))
   const last = parts.at(-1) ?? ''
   return /\?\W*$/.test(last) || ASKS.test(last) ? 'question' : 'answer'
@@ -337,18 +339,22 @@ export function replyKind(text: string, options: string[] = []): 'none' | 'quest
 
 // Whether a new end-of-turn question is the one an open card already asks, put again or reworded.
 // Only then does it replace that card; a different question gets a card beside it (S7). Compared on
-// the words that name the work. A title with too few of them ("Should I go ahead?") is compared on
+// the words that name the work: every one either title names must be in the other's text, since a
+// card replaced by mistake is lost while one kept by mistake is only one card more. A title with too few of them ("Should I go ahead?") is compared on
 // its whole text; one whose whole text names nothing is replaced, since nothing says what it asked.
 const COMMON = new Set(('about after again also another anything because been before being both could does doing done each every first from give have here into just keep know like make more most much need next once only other over please ready same shall should some still than that them then there these they this those through until want well were what when where which while will with without would your yours ' +
-  'ahead build start decision question').split(' '))
-const namingWords = (t: string) => new Set((stripMd(t).toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? []).filter(w => (w.length > 3 || /\d/.test(w)) && !COMMON.has(w)))
+  'ahead build start decision question now today first then okay').split(' '))
+// moved, moving, moves → move: a reworded question keeps its words in another form.
+const stem = (w: string) => (/\d/.test(w) ? w : w.replace(/(?<=...)(ing|ed|es|s)$/, '').replace(/(?<=...)e$/, ''))
+const namingWords = (t: string) => new Set((stripMd(t).toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? []).filter(w => (w.length > 3 || /\d/.test(w)) && !COMMON.has(w)).map(stem))
 export function sameQuestion(open: { title: string; ask?: string | null }, next: { title: string; ask?: string | null }): boolean {
   if (stripMd(open.title).trim().toLowerCase() === stripMd(next.title).trim().toLowerCase()) return true
   let was = namingWords(open.title)
   if (was.size < 2) was = namingWords(`${open.title} ${open.ask ?? ''}`)
   if (!was.size) return true
   const now = namingWords(`${next.title} ${next.ask ?? ''}`)
-  return [...was].filter(w => now.has(w)).length / was.size >= 0.5
+  const before = namingWords(`${open.title} ${open.ask ?? ''}`)
+  return [...was].every(w => now.has(w)) && [...namingWords(next.title)].every(w => before.has(w))
 }
 
 type OpenCard = { id: string; title: string; ask?: string | null; options?: string[] | null; created_at?: string }
