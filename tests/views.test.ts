@@ -199,22 +199,66 @@ test('cards taller than a short pane keep one row per long line, so their bottom
   expect(await tall.find({ type: 'Text', text: /^If deferred/ })).toBeDefined()
 })
 
-test('outside fullscreen the pane is read-only: no buttons, options as text, and a hint to bring fullscreen back', async ($, on) => {
-  const f = fixture(on)
-  f.setCards([{ ...card('own', ['worker-a']), kind: 'decision', options: ['Ship now', 'Wait'] }])
+const inline = ($: any, isFullscreen = false, isFocused = false) => $.ui.mount({ plugin: 'needs-attention', surface: 'terminal', component: 'Pane', requestId: 'needs-attention',
+  props: { bodyColumns: 75, isFocused }, viewport: { columns: 127, rows: 36, isFullscreen } })
+async function startWith($: any, f: any, cards: any[]) {
+  f.setCards(cards)
   await $.session.start({ cwd: '/synthetic', surface: 'terminal', isInteractive: true })
   await f.clock.advance(2000)
-  const mountIn = (isFullscreen: boolean) => $.ui.mount({ plugin: 'needs-attention', surface: 'terminal', component: 'Pane', requestId: 'needs-attention',
-    props: { bodyColumns: 75 }, viewport: { columns: 127, rows: 36, isFullscreen } })
-  const main = await mountIn(false)
-  expect(await main.findAll({ type: 'Button' })).toEqual([])
-  expect(await main.find({ type: 'Text', text: /run \/tui fullscreen and restart/ })).toBeDefined()
-  expect(await main.find({ type: 'Text', text: 'Options: Ship now · Wait' })).toBeDefined()
-  expect(await main.find({ type: 'Text', text: 'Card own' })).toBeDefined()
-  await main.unmount()
-  const full = await mountIn(true)
-  expect((await full.findAll({ type: 'Button' })).length).toBeGreaterThan(0)
-  expect(await full.find({ type: 'Text', text: /tui fullscreen/ })).toBeUndefined()
+}
+
+test('outside fullscreen the pane answers by keyboard: every control has its own key, and the way in and out is shown', async ($, on) => {
+  const f = fixture(on)
+  await startWith($, f, [{ ...card('own', ['worker-a']), kind: 'decision', options: ['Ship now', 'Wait'], source: 'turn-end' }, card('two', ['worker-a'])])
+  const ui = await inline($)
+  expect(await ui.find({ type: 'Text', text: /ctrl\+x tab to answer here · ctrl\+x x to close/ })).toBeDefined()
+  const buttons = await ui.findAll({ type: 'Button' })
+  const keys = buttons.map((b: any) => b.props.hotkey)
+  expect(keys.every((k: any) => typeof k === 'string' && k.length === 1)).toBe(true)
+  expect(new Set(keys).size).toBe(keys.length)
+  expect(buttons.every((b: any) => b.props.plain === true)).toBe(true)
+  await ui.press({ key: 'opt-own-1' })
+  const sent = f.calls.find(c => c.cmd === 'respond')
+  expect([sent.args.id, sent.args.response, sent.args.text]).toEqual(['own', 'reply', 'Wait'])
+  await ui.unmount()
+  const focused = await inline($, false, true)
+  expect(await focused.find({ type: 'Text', text: /Esc: back to the prompt · ctrl\+x x: close/ })).toBeDefined()
+  await focused.unmount()
+  const full = await inline($, true)
+  expect(await full.find({ type: 'Button', key: 'card-next' })).toBeUndefined()
+  expect(await full.find({ type: 'Text', text: '[(!2) This lane]' })).toBeDefined()
+})
+
+test('outside fullscreen j and k choose the card the keys answer, and v switches lanes', async ($, on) => {
+  const f = fixture(on)
+  await startWith($, f, [card('one', ['worker-a']), card('two', ['worker-a']), card('other', ['worker-b'])])
+  const ui = await inline($)
+  expect(await ui.find({ type: 'Button', key: 'ack-one' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'ack-two' })).toBeUndefined()
+  await ui.press({ key: 'card-next' })
+  expect(await ui.find({ type: 'Button', key: 'ack-one' })).toBeUndefined()
+  await ui.press({ key: 'ack-two' })
+  expect(f.calls.filter(c => c.cmd === 'respond').map(c => c.args.id)).toEqual(['two'])
+  await ui.press({ key: 'view-all' })
+  expect(await ui.find({ type: 'Text', text: /checkin · Card other/ })).toBeDefined()
+  await ui.press({ key: 'card-prev' })
+  expect(await ui.find({ type: 'Button', key: 'ack-other' })).toBeDefined()
+  expect((await ui.find({ type: 'Button', key: 'view-lane' }))?.props.hotkey).toBe('v')
+})
+
+test('outside fullscreen one key never dismisses many cards: it asks first, and only the confirm keys are live', async ($, on) => {
+  const f = fixture(on)
+  const old = (id: string) => { const c = card(id, ['worker-a']); return { ...c, lanes: c.lanes.map((l: any) => ({ ...l, last_seen: '2026-11-11T12:00:00Z' })) } }
+  await startWith($, f, [old('a'), old('b')])
+  const ui = await inline($)
+  await ui.press({ key: 'dismiss-gone' })
+  expect(f.calls.some(c => c.cmd === 'dismiss')).toBe(false)
+  expect((await ui.findAll({ type: 'Button' })).map((b: any) => b.props.hotkey)).toEqual(['y', 'n'])
+  await ui.press({ key: 'dismiss-cancel' })
+  expect(await ui.find({ type: 'Button', key: 'dismiss-a' })).toBeDefined()
+  await ui.press({ key: 'dismiss-gone' })
+  await ui.press({ key: 'dismiss-confirm' })
+  expect(f.calls.filter(c => c.cmd === 'dismiss').map(c => c.args.id)).toEqual(['a', 'b'])
 })
 
 test('cards from sessions not seen for a day go first, in their own colour, and can be dismissed', async ($, on) => {

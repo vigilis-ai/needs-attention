@@ -42,6 +42,7 @@ Native Claude Code permissions stay the only authorization: the tools run after 
 ## What you get
 
 - **The pane.** **This lane** shows the cards of the session you are in, **All lanes** every session's, narrowed by repo if you like. Reply, Go ahead, Done or Defer on each card. Cards from sessions not seen for a day go first and can be dismissed.
+- **Without fullscreen.** The pane sits above the prompt and takes keys, not clicks: `ctrl+x tab` to use it, then the key beside each action (`j` and `k` change card), `Esc` back to the prompt, `ctrl+x x` to close. `/tui fullscreen` gives the clickable side pane.
 - **Lanes.** A session's lane is its repo and the name you gave the conversation (`/name`), or `AQ_LANE` when launched with one.
 - **Questions at the end of a turn** (`"auto_cards": true`). A turn that ends on a question to you becomes a card by itself. Typing your answer in the session closes it instead. A card that asked you nothing has **Not a question**; a question that raised no card is raised with `/needs-attention missed`.
 - **A line above the prompt** (`"status_band": true`): how many cards wait here and across lanes.

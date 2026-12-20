@@ -77,6 +77,7 @@ declare module 'claude-code' {
     'needs-attention': {
       snapshot: Shaped<NkSnapshot | null>
       replyTo: string | null
+      paneCursor: string | null
       flash: string | null
       ownerToken: string | null
       processStarted: number | null

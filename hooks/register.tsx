@@ -68,6 +68,9 @@ const laneIdentity = atom({ plugin: 'needs-attention', key: 'laneIdentity' } as 
 const paneView = atom({ plugin: 'needs-attention', key: 'paneView' } as const, null)
 // In All lanes, the one repo shown (null: every repo). Session-local like the view.
 const paneRepo = atom({ plugin: 'needs-attention', key: 'paneRepo' } as const, null)
+// Outside fullscreen one card is drawn in full and takes the keys: the one chosen with j and k
+// (null: the first that can be answered). Session-local.
+const paneCursor = atom({ plugin: 'needs-attention', key: 'paneCursor' } as const, null)
 // Cards named for dismissal (by `/needs-attention dismiss` or attention_propose_dismiss), waiting
 // for the person to confirm in the pane. Session-local; nothing closes until they press it.
 type PendingDismiss = { ids: string[]; reason: string | null; by: 'you' | 'agent' }
@@ -102,6 +105,7 @@ function requestsInView(requests: NkRequest[], view: PaneView, repo: string | nu
 
 async function selectRepo($: any, repo: string | null) {
   await update($, paneRepo, () => repo)
+  void update($, paneCursor, () => null)
   void update($, replyTo, () => null)
   void update($, flash, () => null)
   const snap = await read($, snapshot)
@@ -111,6 +115,7 @@ async function selectRepo($: any, repo: string | null) {
 async function selectView($: any, view: PaneView) {
   // The highlight moving is the feedback, so it is the one write the press waits on.
   await update($, paneView, () => view)
+  void update($, paneCursor, () => null)
   void update($, replyTo, () => null)
   void update($, flash, () => null)
   const snap = await read($, snapshot)
@@ -388,16 +393,17 @@ export function findingsOf(rep: any, broker: any): { text: string; tone: 'warn' 
   return out
 }
 
-function insightsView(ui: any, data: any, width: number, $: any) {
+function insightsView(ui: any, data: any, width: number, $: any, keyOnly = false) {
   const { Box, Text, Button } = ui
   const rep = data?.report
   const days = data?.days ?? 7
   const head = (
-    <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+    <Box flexDirection="row" columnGap={keyOnly ? 2 : 1} flexWrap="wrap">
       <Text bold>Needs Attention · Insights</Text>
       <Text dimColor>{`last ${days} days`}</Text>
-      {[7, 30, 90].map(d => <Button key={`days-${d}`} plain label={`[${d}d]`} onPress={pressed($, `days-${d}`, () => refreshInsights($, d, data?.judging ?? 0))} />)}
-      <Button key="view-lane-back" plain label="[Cards]" onPress={pressed($, 'view-lane-back', () => selectView($, 'lane'))} />
+      {[7, 30, 90].map(d => <Button key={`days-${d}`} plain {...(keyOnly ? { label: `${d} days`, hotkey: String(d)[0] } : { label: `[${d}d]` })} onPress={pressed($, `days-${d}`, () => refreshInsights($, d, data?.judging ?? 0))} />)}
+      <Button key="view-lane-back" plain {...(keyOnly ? { label: 'Cards', hotkey: 'b' } : { label: '[Cards]' })} onPress={pressed($, 'view-lane-back', () => selectView($, 'lane'))} />
+      {keyOnly && <Text dimColor>ctrl+x tab: keys work here · ctrl+x x: close</Text>}
     </Box>
   )
   if (!rep?.ok) return <Box flexDirection="column">{head}<Text dimColor>{rep?.error ? `Could not read the queue: ${rep.error}` : 'Reading the queue…'}</Text></Box>
@@ -747,8 +753,17 @@ async function respond($: any, r: NkRequest, response: string, text?: string) {
     ? `${r.id}: ${response} recorded (rev ${res.rev}) · ${res.state.replace(/_/g, ' ')}`
     : `${r.id}: NOT recorded: ${res.error}${res.detail ? ` (${res.detail})` : ''}`
   await update($, flash, () => msg)
-  if (res.ok) await update($, replyTo, () => null)
+  if (res.ok) {
+    await update($, replyTo, () => null)
+    await update($, paneCursor, () => null)
+  }
   await poll($)
+}
+
+async function selectCard($: any, id: string) {
+  await update($, paneCursor, () => id)
+  void update($, replyTo, () => null)
+  void update($, flash, () => null)
 }
 
 async function toggleReply($: any, id: string) {
@@ -1319,18 +1334,19 @@ async function renderPane($: any, e: any) {
   const snap = (await read($, snapshot)) as NkSnapshot | null
   const replying = await read($, replyTo)
   const note = await read($, flash)
-  const pending = await read($, pendingDismiss)
+  const pendingRef = await read($, pendingDismiss)
   const view = (await read($, paneView)) ?? 'lane'
   const repo = view === 'all' ? await read($, paneRepo) : null
   const width = Math.max(24, e.props.bodyColumns ?? 60)
   const surface = e.surface
-  // Outside fullscreen the terminal draws the pane inline and takes no clicks, so nothing here
-  // should look pressable: cards are shown read-only, with a hint to bring fullscreen back.
-  const readOnly = surface === 'terminal' && e.viewport?.isFullscreen === false
-  const mode = `${surface} · fullscreen ${e.viewport?.isFullscreen ?? '?'} · ${readOnly ? 'read-only' : 'clickable'}`
+  // Outside fullscreen the terminal draws the pane inline and takes keys but no clicks, so every
+  // control shows its key ("r: Reply") and one card at a time, in full, holds the card keys.
+  const keyOnly = surface === 'terminal' && e.viewport?.isFullscreen === false
+  const kb = (k: string) => (keyOnly ? { plain: true, hotkey: k } : {})
+  const mode = `${surface} · fullscreen ${e.viewport?.isFullscreen ?? '?'} · ${keyOnly ? 'keyboard' : 'clickable'}`
   if (mode !== lastPaneMode) { lastPaneMode = mode; diag.note('pane', `drawn: ${mode}`) }
   if (!snap) return <Text dimColor>Needs Attention: loading…</Text>
-  if (view === 'insights') return insightsView({ Box, Text, Button }, await read($, insightsAtom), width, $)
+  if (view === 'insights') return insightsView({ Box, Text, Button }, await read($, insightsAtom), width, $, keyOnly)
 
   const now = Date.parse(snap.now)
   const ago = (t: string | null) => {
@@ -1369,13 +1385,18 @@ async function renderPane($: any, e: any) {
   // card's bottom (its recheck command, its lanes) out of sight. When the cards' full height would
   // not fit the room, each long line keeps one row and ends in an ellipsis.
   const rowsOf = (t?: string | null) => (t ? Math.ceil(stripMd(t).length / Math.max(1, width - 4)) : 0)
-  const fullRows = 4 + open.reduce((n, r) => n + 8 + rowsOf(r.ask) + rowsOf(r.brief?.situation) + r.lanes.length, 0)
-  const tight = (e.props.scroll?.bodyRows ?? Infinity) < fullRows
-  const fit = tight ? { wrap: 'truncate-end' } : {}
   // Hotkeys go to the first card that can be answered: two cards on one key would press neither.
   const keyed = open.find(r => !isGone(r, now) && r.kind !== 'approval' && (r.state === 'awaiting_human' || r.state === 'deferred'))?.id
+  const cursor = await read($, paneCursor)
+  const selected = open.find(r => r.id === cursor) ?? open.find(r => r.id === keyed) ?? open[0]
+  const at = selected ? open.indexOf(selected) : -1
+  const shown = keyOnly ? (selected ? [selected] : []) : open
+  const fullRows = 4 + (keyOnly ? open.length : 0) + shown.reduce((n, r) => n + 8 + rowsOf(r.ask) + rowsOf(r.brief?.situation) + r.lanes.length, 0)
+  const tight = (e.props.scroll?.bodyRows ?? Infinity) < fullRows
+  const fit = tight ? { wrap: 'truncate-end' } : {}
   const card = (r: NkRequest) => {
-    const hk = (k: string) => (r.id === keyed ? { hotkey: k } : {})
+    // A hotkey is one character, so a tenth option is reached with Tab and Enter.
+    const hk = (k: string) => (keyOnly ? { plain: true, ...(k.length === 1 ? { hotkey: k } : {}) } : r.id === keyed && k.length === 1 ? { hotkey: k } : {})
     const stale = isGone(r, now)
     const [label, color] = r.kind === 'approval' ? ['DISABLED', 'yellow']
       : stale ? [`SESSION NOT SEEN FOR ${ago(new Date(lastSeenOf(r)!).toISOString()).replace(' ago', '')}`, 'magenta']
@@ -1392,10 +1413,7 @@ async function renderPane($: any, e: any) {
           <Text dimColor> · {ago(r.updated_at)}</Text>
         </Text>
         <Text bold>{stripMd(r.title)}</Text>
-        {readOnly && r.kind === 'decision' && (r.options ?? []).length > 0 && (
-          <Text dimColor {...fit}>Options: {(r.options ?? []).join(' · ')}</Text>
-        )}
-        {!readOnly && <Box flexDirection="row" flexWrap="wrap">
+        <Box flexDirection="row" flexWrap="wrap" {...(keyOnly ? { columnGap: 2 } : {})}>
           {answerable && r.kind === 'action' && (
             <Button key={`done-${r.id}`} label="Done — recheck" variant="primary" {...hk('d')} onPress={pressed($, `done-${r.id}`, () => respond($, r, 'done'))} />
           )}
@@ -1413,13 +1431,13 @@ async function renderPane($: any, e: any) {
           ))}
           {answerable && <Button key={`reply-${r.id}`} label="Reply" {...hk('r')} onPress={pressed($, `reply-${r.id}`, () => toggleReply($, r.id))} />}
           {answerable && r.state === 'awaiting_human' && <Button key={`defer-${r.id}`} label="Defer" {...hk('f')} onPress={pressed($, `defer-${r.id}`, () => respond($, r, 'defer'))} />}
-          {stale && <Button key={`dismiss-${r.id}`} label="Dismiss" variant="primary" onPress={pressed($, `dismiss-${r.id}`, () => dismiss($, [r]))} />}
+          {stale && <Button key={`dismiss-${r.id}`} label="Dismiss" variant="primary" {...kb('x')} onPress={pressed($, `dismiss-${r.id}`, () => dismiss($, [r]))} />}
           {answerable && r.source === 'turn-end' && <Button key={`naq-${r.id}`} label="Not a question" {...hk('n')} onPress={pressed($, `naq-${r.id}`, () => notAQuestion($, r))} />}
-          <Button key={`brief-${r.id}`} label="Copy for agent" onPress={pressed($, `brief-${r.id}`, () => copyBrief($, r, surface))} />
+          <Button key={`brief-${r.id}`} label="Copy for agent" {...kb('c')} onPress={pressed($, `brief-${r.id}`, () => copyBrief($, r, surface))} />
           {origin?.session && (
-            <Button key={`lanecmd-${r.id}`} label="Copy lane command" onPress={pressed($, `lanecmd-${r.id}`, () => copyLaneCommand($, origin, surface))} />
+            <Button key={`lanecmd-${r.id}`} label="Copy lane command" {...kb('l')} onPress={pressed($, `lanecmd-${r.id}`, () => copyLaneCommand($, origin, surface))} />
           )}
-        </Box>}
+        </Box>
         {r.kind === 'approval' && <Text color="yellow">Approvals disabled until participant binding is fixed. Do not act on prior queue approvals.</Text>}
         {stripMd(r.ask) !== stripMd(r.title) && !/\*\*Decision:\*\*/.test(r.ask) && <Text {...fit}>{stripMd(r.ask)}</Text>}
         {r.brief?.situation && r.brief.situation !== r.ask && <Text dimColor {...fit}>Situation: {stripMd(r.brief.situation)}</Text>}
@@ -1450,10 +1468,10 @@ async function renderPane($: any, e: any) {
             {l.verify_command && l.verify_command !== r.verify_command ? <Text dimColor> · check: {l.verify_command}</Text> : ''}
           </Text>
         ))}
-        {answerable && !readOnly && replying === r.id && (
+        {answerable && replying === r.id && (
           <Input
             key={`input-${r.id}`}
-            label="Reply: "
+            label="Reply"
             placeholder={r.kind === 'action' ? 'note for the agent (no secrets); it still has to recheck' : 'your answer'}
             submitLabel="send"
             autoFocus
@@ -1464,6 +1482,9 @@ async function renderPane($: any, e: any) {
     )
   }
 
+  // Only cards still open: one closed meanwhile drops out, and an empty list closes the box.
+  const staged = (pendingRef?.ids ?? []).map(id => snap.requests.find(r => r.id === id)).filter((r): r is NkRequest => !!r && r.kind !== 'approval' && !['resolved', 'superseded', 'withdrawn'].includes(r.state))
+  const pending = staged.length ? pendingRef : null
   const waiting = open.filter(r => r.kind !== 'approval' && r.state === 'awaiting_human' && !isGone(r, now)).length
   // null: not read yet (a pane opened without /needs-attention); show it rather than hide it.
   const help = (await read($, showHelp)) !== false
@@ -1516,24 +1537,38 @@ async function renderPane($: any, e: any) {
         {gone.length > 0 && <Text color="magenta">{` · ${gone.length} from sessions not seen for a day`}</Text>}
         <Text dimColor> · {shortLane}{isOwner ? '' : ' (not owner)'}</Text>
       </Text>
-      {readOnly && (
-        <Text dimColor>{`Read-only: ${view === 'lane' ? 'this lane' : 'all lanes'} · ${laneCounts.open} here · ${allCounts.open} in all lanes`}</Text>
+      {keyOnly && (
+        <Text color="cyan">{e.props.isFocused
+          ? 'Keys work here: press the key beside an action · arrows scroll · Esc: back to the prompt · ctrl+x x: close'
+          : 'Use the keyboard: ctrl+x tab to answer here · ctrl+x x to close'}</Text>
       )}
-      {readOnly && (
-        <Text color="cyan">Fullscreen is off in this session, so cards can't be clicked here. To get the side pane back, run /tui fullscreen and restart the session. Meanwhile, answer in Claude Duet.</Text>
+      {keyOnly && !pending && (
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+          <Text bold>{`${view === 'lane' ? 'This lane' : repo ?? 'All lanes'}${open.length > 1 ? ` · card ${at + 1} of ${open.length}` : ''}`}</Text>
+          {open.length > 1 && <Button key="card-next" plain hotkey="j" label="Next card" onPress={pressed($, 'card-next', () => selectCard($, open[(at + 1) % open.length].id))} />}
+          {open.length > 1 && <Button key="card-prev" plain hotkey="k" label="Previous" onPress={pressed($, 'card-prev', () => selectCard($, open[(at + open.length - 1) % open.length].id))} />}
+          {view === 'lane'
+            ? <Button key="view-all" plain hotkey="v" label={`All lanes (${allCounts.open})`} onPress={pressed($, 'view-all', () => selectView($, 'all'))} />
+            : <Button key="view-lane" plain hotkey="v" label={`This lane (${laneCounts.open})`} onPress={pressed($, 'view-lane', () => selectView($, 'lane'))} />}
+          {view === 'all' && repoRow && (() => {
+            const ring = [null, ...repos], next = ring[(ring.indexOf(repo) + 1) % ring.length]
+            return <Button key="repo-next" plain hotkey="g" label={`Repo: ${next ?? 'every repo'}`} onPress={pressed($, 'repo-next', () => selectRepo($, next))} />
+          })()}
+          {gone.length > 0 && <Button key="dismiss-gone" plain hotkey="z" label={`Dismiss ${gone.length} not seen`} onPress={pressed($, 'dismiss-gone', () => update($, pendingDismiss, () => ({ ids: gone.map(r => r.id), reason: 'session not seen for a day', by: 'you' as const })))} />}
+          <Button key="copy-all" plain hotkey="y" label="Copy all" onPress={pressed($, 'copy-all', () => copyAll($, open, view, surface, repo))} />
+          <Button key="help" plain hotkey="h" label={help ? 'Hide help' : 'Help'} onPress={pressed($, 'help', () => update($, showHelp, cur => cur === false))} />
+        </Box>
       )}
-      {!readOnly && <Box flexDirection="row" columnGap={1}>
+      {!keyOnly && <Box flexDirection="row" columnGap={1}>
         {viewButton('view-lane', 'This lane', 'lane', laneCounts)}
         {viewButton('view-all', 'All lanes', 'all', allCounts)}
         {gone.length > 0 && <Button key="dismiss-gone" plain label={`[Dismiss ${gone.length} not seen]`} onPress={pressed($, 'dismiss-gone', () => dismiss($, gone))} />}
         <Button key="copy-all" plain label="[Copy all]" onPress={pressed($, 'copy-all', () => copyAll($, open, view, surface, repo))} />
         <Button key="help" plain label={help ? '[Hide help]' : '[?]'} onPress={pressed($, 'help', () => update($, showHelp, cur => cur === false))} />
       </Box>}
-      {view === 'all' && !readOnly && repoRow}
+      {view === 'all' && !keyOnly && repoRow}
       {pending && (() => {
-        // Only cards still open: one closed meanwhile drops out, and an empty list closes the box.
-        const rs = pending.ids.map(id => snap.requests.find(r => r.id === id)).filter((r): r is NkRequest => !!r && r.kind !== 'approval' && !['resolved', 'superseded', 'withdrawn'].includes(r.state))
-        if (!rs.length) return null
+        const rs = staged
         const n = rs.length
         return (
           <Box key="pending-dismiss" flexDirection="column" borderStyle="round" borderColor="magenta" paddingX={1} width={width}>
@@ -1541,16 +1576,18 @@ async function renderPane($: any, e: any) {
             {pending.reason && <Text {...fit}>Why: {pending.reason}</Text>}
             {rs.map(r => <Text key={`pending-${r.id}`} {...fit}><Text dimColor>{`${r.id} · ${repoOf(r)} · `}</Text>{stripMd(r.title)}</Text>)}
             <Text dimColor {...fit}>Closes them for every lane as withdrawn. Nothing is delivered to their sessions.</Text>
-            {readOnly
-              ? <Text color="cyan">Confirm in a fullscreen session or in Claude Duet: this pane can't take clicks.</Text>
-              : <Box flexDirection="row" columnGap={1}>
-                  <Button key="dismiss-confirm" label={`Dismiss ${n}`} variant="primary" onPress={pressed($, 'dismiss-confirm', () => confirmDismiss($, rs, pending))} />
-                  <Button key="dismiss-cancel" label="Cancel" onPress={pressed($, 'dismiss-cancel', () => update($, pendingDismiss, () => null))} />
-                </Box>}
+            <Box flexDirection="row" columnGap={keyOnly ? 2 : 1}>
+              <Button key="dismiss-confirm" label={`Dismiss ${n}`} variant="primary" {...kb('y')} onPress={pressed($, 'dismiss-confirm', () => confirmDismiss($, rs, pending))} />
+              <Button key="dismiss-cancel" label="Cancel" {...kb('n')} onPress={pressed($, 'dismiss-cancel', () => update($, pendingDismiss, () => null))} />
+            </Box>
           </Box>
         )
       })()}
-      {help && (
+      {help && keyOnly && (
+        // The inline pane has few rows, so its help stays short and leaves the card in view.
+        <Text dimColor>All lanes shows every session's cards. Copy makes a brief to paste to another agent; Copy lane command reopens the card's session. For a side pane you can click: /tui fullscreen.</Text>
+      )}
+      {help && !keyOnly && (
         <Box flexDirection="column">
           <Text dimColor>This lane: cards from this session. All lanes: every session's cards, narrowed to one repo with the Repo row. Answer with a card's buttons; Reply sends your own words.</Text>
           <Text dimColor>Copy for agent / Copy all: a plain-text brief to hand to another agent. Copy lane command: a terminal command that reopens the card's originating Claude session.</Text>
@@ -1559,7 +1596,7 @@ async function renderPane($: any, e: any) {
       )}
       {snap.overlay && !snap.overlay.ok && <Text color="yellow">Personal overlay: {snap.overlay.error} ({snap.overlay.path})</Text>}
       {profile && !help && (
-        <Text dimColor>{`My attention · ${profile.name} · ${profile.preferences.length} preference${profile.preferences.length === 1 ? '' : 's'}${profile.reminders.length ? ` · ${profile.reminders.length} reminders` : ''} (? for details)`}</Text>
+        <Text dimColor>{`My attention · ${profile.name} · ${profile.preferences.length} preference${profile.preferences.length === 1 ? '' : 's'}${profile.reminders.length ? ` · ${profile.reminders.length} reminders` : ''} (${keyOnly ? 'h' : '?'} for details)`}</Text>
       )}
       {profile && help && (
         <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
@@ -1576,12 +1613,15 @@ async function renderPane($: any, e: any) {
           ))}
         </Box>
       )}
-      {surface === 'terminal' && !readOnly && !e.props.isFocused && open.length > 0 && (
+      {surface === 'terminal' && !keyOnly && !e.props.isFocused && open.length > 0 && (
         <Text dimColor>ctrl+x tab: answer here (number keys pick, r reply, f defer, arrows scroll) · Esc: back to the prompt · ctrl+x x: close</Text>
       )}
       {note && <Text color="yellow">{note}</Text>}
       {open.length === 0 && <Text dimColor>{view === 'lane' ? 'Nothing needs you in this lane.' : repo ? `Nothing needs you in ${repo}.` : 'Nothing needs you across all lanes.'}</Text>}
-      {open.map(card)}
+      {!(keyOnly && pending) && shown.map(card)}
+      {keyOnly && !pending && open.length > 1 && open.map(r => (
+        <Text key={`row-${r.id}`} wrap="truncate-end" dimColor={r !== selected}>{`${r === selected ? '›' : ' '} ${r.kind} · ${stripMd(r.title)} · ${isGone(r, now) ? 'session not seen for a day' : (STATE[r.state]?.[0] ?? r.state).toLowerCase()}`}</Text>
+      ))}
     </Box>
   )
 }
