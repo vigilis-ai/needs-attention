@@ -19,10 +19,10 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { NkRequest, NkSnapshot, NkLane } from '../types'
-import { endingTail, leftNote, missedCardOf, parseBriefLine, replacedBy, settledBy, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
+import { endingTail, leftNote, matchItems, missedCardOf, openLineOf, parseBriefLine, withoutOpenLine, replacedBy, settledBy, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
 import type { TurnEndCard } from './detect.ts'
 import * as trace from './trace.ts'
-import { AUTH_FAILURE, AUTH_HINT, briefPrompt, publishSchema } from '../store/tools.mjs'
+import { AUTH_FAILURE, AUTH_HINT, briefPrompt, publishSchema, itemsPrompt, itemsText, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tools.mjs'
 import { edge as EDGE } from '../edges/active.mjs'
 import * as diag from './diag.ts'
 import { dismissNote, matchDismiss, parseDismissArgs } from './dismiss.ts'
@@ -193,8 +193,20 @@ async function postTurnEndCard($: any, text: string) {
   if (paused) return
   const ov = await aq($, 'overlay', {})
   if (!ov.ok || !ov.active || ov.profile?.auto_cards !== true) return
-  const c = turnEndCardOf(text)
-  if (c) await publishTurnEndCard($, c, text)
+  // The open items line is not part of the question the turn ended on.
+  const ending = itemsOn ? withoutOpenLine(text) : text
+  const c = turnEndCardOf(ending)
+  if (c) await publishTurnEndCard($, c, ending)
+}
+
+// The items a turn ended with: new ones raised, repeated ones counted (docs/scenarios.md, Open items).
+async function recordItems($: any, text: string) {
+  const texts = openLineOf(text)
+  if (!texts.length) return
+  const open = await aq($, 'items', { lane })
+  const { raise, again } = matchItems(open.ok ? open.items : [], texts)
+  const res = await aq($, 'items-raise', { lane, token, session: await $.session.id(), cwd, raise, again })
+  if (!res.ok) diag.note('items', `not recorded: ${res.error}`)
 }
 
 // Publish an end-of-turn card and keep the reply it came from in the local store, so the person
@@ -611,6 +623,9 @@ const QUIET_MS = 10_000
 const OPEN_MS = 6_000
 let quietPoll = false
 let autoCards = false
+// Profile open_items: the agent names work it leaves open in an **Open:** line (docs/scenarios.md).
+let itemsOn = false
+let itemToolRegistered = false
 let lastSyncAt = 0
 const ownOpen = () => lastRequests.some(r =>
   !['resolved', 'superseded', 'withdrawn'].includes(r.state) && r.lanes.some(l => l.lane === lane && l.outcome === 'open'))
@@ -740,6 +755,12 @@ async function poll($: any) {
     }
     quietPoll = s.overlay?.profile?.quiet_poll === true
     autoCards = s.overlay?.profile?.auto_cards === true
+    itemsOn = s.overlay?.profile?.open_items === true
+    // Its tool only where the profile asks for open items, so other sessions see no new tool.
+    if (itemsOn && !itemToolRegistered) {
+      itemToolRegistered = true
+      await $.tool.register({ name: 'attention_item', isDeferred: false, description: ITEM_TOOL_DESCRIPTION, inputSchema: ITEM_SCHEMA }).catch(() => {})
+    }
     edgeState.server = typeof s.overlay?.profile?.broker === 'string' && s.overlay.profile.broker ? s.overlay.profile.broker : null
     if (s.install) edgeState.install = s.install
     edgeState.probeUrl = typeof s.overlay?.profile?.broker_probe === 'string' && s.overlay.profile.broker_probe ? s.overlay.profile.broker_probe : DEFAULT_PROBE_URL
@@ -748,7 +769,7 @@ async function poll($: any) {
       void brokerListen($, t, edgeHost($))
     }
     if (isOwner && (s.overlay?.profile?.ledger === true || (typeof s.overlay?.profile?.ledger === 'string' && s.overlay.profile.ledger))) sendLedger($)
-    await update($, snapshot, () => ({ now: s.now, requests: s.requests, overlay: s.overlay }))
+    await update($, snapshot, () => ({ now: s.now, requests: s.requests, overlay: s.overlay, ...(itemsOn ? { items: s.items ?? 0 } : {}) }))
     if (isPaneLane) {
       const view = (await read($, paneView)) ?? 'lane'
       const visible = requestsInView(s.requests, view, await read($, paneRepo))
@@ -1355,7 +1376,7 @@ async function renderBand($: any, e: any, next: any) {
   const waiting = live.filter(r => r.state === 'awaiting_human')
   const here = waiting.filter(r => r.lanes.some(l => l.lane === lane)).length
   const deferred = live.filter(r => r.state === 'deferred').length
-  const later = deferred ? ` · ${deferred} deferred` : ''
+  const later = `${deferred ? ` · ${deferred} deferred` : ''}${snap.items ? ` · ${snap.items} open item${snap.items === 1 ? '' : 's'}` : ''}`
   const hint = doctorHint(Number(await $.clock.now()))
   const fix = hint ? <Text color="yellow">{` · ⚠ ${hint} · /needs-attention doctor`}</Text> : null
   if (waiting.length === 0)
@@ -1638,7 +1659,7 @@ async function renderPane($: any, e: any) {
         <Box flexDirection="column">
           <Text dimColor>This lane: cards from this session. All lanes: every session's cards, narrowed to one repo with the Repo row. Answer with a card's buttons; Reply sends your own words.</Text>
           <Text dimColor>Copy for agent / Copy all: a plain-text brief to hand to another agent. Copy lane command: a terminal command that reopens the card's originating Claude session.</Text>
-          <Text dimColor>Profile switches (profile.json beside the queue): auto_cards, ledger, status_band. Press "Hide help" to close this; "?" brings it back.</Text>
+          <Text dimColor>Profile switches (profile.json beside the queue): auto_cards, open_items, ledger, status_band. Press "Hide help" to close this; "?" brings it back.</Text>
         </Box>
       )}
       {snap.overlay && !snap.overlay.ok && <Text color="yellow">Personal overlay: {snap.overlay.error} ({snap.overlay.path})</Text>}
@@ -1736,6 +1757,8 @@ export const register: Register = on => {
       }
       if (e.reason === 'answer' && !publishedThisTurn && isOwner && lane && typeof e.answer === 'string')
         await postTurnEndCard($, e.answer).catch(() => {})
+      if (e.reason === 'answer' && itemsOn && isOwner && lane && typeof e.answer === 'string')
+        await recordItems($, e.answer).catch(() => {})
     }
     trace.record('hook: turn.complete (after the turn)', trace.tick() - t0)
     return done
@@ -1750,6 +1773,7 @@ export const register: Register = on => {
     if (paused || !r?.sections) return r
     const sections = [...r.sections]
     if (autoCards) sections.push({ id: 'needs-attention:brief', text: BRIEF_PROMPT, scope: 'session' })
+    if (itemsOn) sections.push({ id: 'needs-attention:items', text: itemsPrompt, scope: 'session' })
     if (edgeState.server) sections.push({ id: 'needs-attention:edge', text: EDGE_PROMPT, scope: 'session' })
     return sections.length === r.sections.length ? r : { ...r, sections }
   }).catch(($, e, next) => next(e))
@@ -1786,6 +1810,14 @@ export const register: Register = on => {
     const context = [...(e.context ?? [])]
     if (overlay.ok && overlay.active) context.push(overlay.text)
     if (left) context.push(left)
+    // The session's open items, back with each typed message, so the agent settles what it finished.
+    if (itemsOn && e.origin.kind === 'composer' && !paused) {
+      const its = await aq($, 'items', { lane })
+      if (its.ok && its.items.length) {
+        context.push(itemsText(its.items))
+        void aq($, 'items-carried', { lane, token }).catch(() => {})
+      }
+    }
     if (needsBrief && e.origin.kind === 'composer') {
       const b = await aq($, 'brief', { lane })
       if (b.ok) {
@@ -1855,6 +1887,14 @@ export const register: Register = on => {
     if (!isOwner) return notOwnerResult($)
     const a = e as any
     const res = await aq($, 'resolve', { id: a.id, lane, token, note: a.note, withdraw: a.withdraw })
+    kick($)
+    return toolResult($, res)
+  }).catch(() => ({ result: JSON.stringify({ ok: false, error: 'Needs Attention store failed' }) }))
+
+  on('tool.run', { tool: 'mcp__needs-attention__attention_item' }, async ($, e) => {
+    if (!isOwner) return notOwnerResult($)
+    const a = e as any
+    const res = await aq($, 'item-settle', { id: a.id, lane, token, state: a.state, filed_as: a.filed_as, by: 'agent', where: 'session' })
     kick($)
     return toolResult($, res)
   }).catch(() => ({ result: JSON.stringify({ ok: false, error: 'Needs Attention store failed' }) }))

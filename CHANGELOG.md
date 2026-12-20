@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Open items, the first part, behind a new profile switch `open_items` (off by default): work a turn
+leaves open that is not a question (a next step, a follow-up, something to file) is kept in a list
+per session instead of a card. The agent names it in an `**Open:**` line, gets the list back with
+each message you type, and marks items done or filed with a new tool, `attention_item`, offered only
+where the switch is on. Only you drop one. The status line counts them, and cards are unchanged. The
+wrap-up card and the digest that bring the list back to you come next; leave the switch off until
+then.
+
 ## 1.5.1 — 2026-12-20
 
 The pane shows the cards of a queue written by an older version again. 1.5.0 read a column such a

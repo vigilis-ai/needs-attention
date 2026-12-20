@@ -186,3 +186,34 @@ test('an answer two processes of one thread both see goes in once', async () => 
   assert.equal(deliver(l, pending).length, 1, 'the first process hands it over')
   assert.equal(deliver(l, pending).length, 0, 'the second, holding the same list, does not')
 })
+
+test('with open_items, a turn\'s Open line is kept as items, given back with the next message and settled by the agent; the card is as before', async () => {
+  const call0 = server()
+  const listed = async on => { profile({ auto_cards: true, open_items: on }); return (await call0('attention_status')).ok }
+  await listed(false)
+  hook('stop', { last_assistant_message: 'Merged.\n\n**Open:** Update the toolkit; File the resume gap', stop_hook_active: false })
+  assert.equal(aq('items', { all: true }).items.length, 0, 'off: no items')
+  profile({ auto_cards: true, open_items: true })
+  assert.match(ctx(hook('session-start', { source: 'startup' })), /\*\*Open:\*\*/, 'the Open line is asked for')
+  hook('stop', { last_assistant_message: 'Merged.\n\n**Open:** Update the toolkit; File the resume gap', stop_hook_active: false, turn_id: 'turn-2' })
+  const its = aq('items', { all: true }).items
+  assert.deepEqual(its.map(i => i.text), ['Update the toolkit', 'File the resume gap'])
+  assert.equal(aq('list').requests.filter(r => r.source === 'turn-end').length, 0, 'an Open line is not a question')
+  hook('stop', { last_assistant_message: 'Tests pass.\n\nShould I deploy it to staging now?\n\n**Open:** update the toolkit', stop_hook_active: false, turn_id: 'turn-3' })
+  assert.equal(aq('items', { all: true }).items.length, 2, 'raised again, not added')
+  assert.match(aq('list').requests.find(r => r.source === 'turn-end').title, /deploy it to staging/)
+  const told = ctx(hook('prompt', { prompt: 'what is left?' }))
+  assert.match(told, new RegExp(`${its[0].id}: Update the toolkit`))
+  const call = server()
+  const done = await call('attention_item', { id: its[1].id, state: 'filed', filed_as: 'PROJ-7' })
+  assert.equal(done.ok, true)
+  assert.deepEqual(aq('items', { all: true }).items.map(i => i.id), [its[0].id])
+})
+
+test('the MCP server lists attention_item only when open_items is on', async () => {
+  const list = () => JSON.parse(execFileSync('node', ['--no-warnings', SERVER], { env, encoding: 'utf8', input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n' })).result.tools.map(t => t.name)
+  profile({ open_items: false })
+  assert.equal(list().includes('attention_item'), false)
+  profile({ open_items: true })
+  assert.equal(list().includes('attention_item'), true)
+})

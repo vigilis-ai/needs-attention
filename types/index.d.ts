@@ -72,7 +72,8 @@ export type NkOverlay = {
     broker?: string
   } | null
 }
-export type NkSnapshot = { now: string; requests: NkRequest[]; overlay?: NkOverlay }
+/** items: this lane's open items (profile open_items). */
+export type NkSnapshot = { now: string; requests: NkRequest[]; overlay?: NkOverlay; items?: number }
 
 declare module 'claude-code' {
   interface PluginState {

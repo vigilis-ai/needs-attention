@@ -136,6 +136,10 @@ export function open(path = dataPaths().db, { readOnly = false } = {}) {
       lane TEXT PRIMARY KEY, session TEXT, cwd TEXT, last_seen TEXT, busy INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS session_lanes (
       session TEXT PRIMARY KEY, lane TEXT NOT NULL, cwd TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS items (
+      id TEXT PRIMARY KEY, lane TEXT NOT NULL, session TEXT, cwd TEXT, text TEXT NOT NULL,
+      raised_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', settled_at TEXT, settled_by TEXT,
+      settled_where TEXT, filed_as TEXT, turns_carried INTEGER NOT NULL DEFAULT 0, reraised INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, request_id TEXT,
       lane TEXT, type TEXT NOT NULL, detail TEXT);
@@ -739,6 +743,72 @@ const commands = {
     })
   },
 
+  // --- Open items (docs/scenarios.md, Open items) ------------------------------------------
+  // Work a session left open that is not a decision: a next step, a follow-up, something to file.
+  // The agent raises them at the end of a turn (**Open:** line); the host matches each against the
+  // lane's open items and sends the new texts in raise and the repeated ones' ids in again. An item
+  // ends only in a named state: done or filed by the agent, dropped or done by the person.
+  // Silence and a session's end close nothing.
+  'items-raise'(db, a) {
+    return tx(db, () => {
+      const owned = ownershipProblem(db, a.lane, a.token)
+      if (owned) return { ok: false, error: owned }
+      const t = now()
+      const raised = []
+      for (const raw of (Array.isArray(a.raise) ? a.raise : []).slice(0, 10)) {
+        const text = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 200)
+        if (!text) continue
+        if (SECRET_PATTERNS.some(p => p.test(text))) continue
+        const id = `it-${randomBytes(3).toString('hex')}`
+        db.prepare('INSERT INTO items (id, lane, session, cwd, text, raised_at) VALUES (?,?,?,?,?,?)').run(id, a.lane, a.session ?? null, a.cwd ?? null, text, t)
+        event(db, null, a.lane, 'item_raised', { item: id })
+        raised.push(id)
+      }
+      const again = (Array.isArray(a.again) ? a.again : []).map(String)
+      for (const id of again) {
+        const r = db.prepare("UPDATE items SET reraised = reraised + 1 WHERE id = ? AND lane = ? AND state = 'open'").run(id, a.lane)
+        if (r.changes) event(db, null, a.lane, 'item_reraised', { item: id })
+      }
+      return { ok: true, raised }
+    })
+  },
+  // A lane's open items, or every lane's with all; closed ones too with closed.
+  items(db, a) {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items'").get()) return { ok: true, items: [] }
+    const where = [a.closed ? null : "state = 'open'", a.all ? null : 'lane = ?'].filter(Boolean)
+    const rows = db.prepare(`SELECT * FROM items ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY raised_at`).all(...(a.all ? [] : [a.lane]))
+    return { ok: true, items: rows }
+  },
+  // The agent was given its open items again (with the person's message).
+  'items-carried'(db, a) {
+    return tx(db, () => {
+      if (ownershipProblem(db, a.lane, a.token)) return { ok: false, error: 'not the lane owner' }
+      const r = db.prepare("UPDATE items SET turns_carried = turns_carried + 1 WHERE lane = ? AND state = 'open'").run(a.lane)
+      return { ok: true, carried: r.changes }
+    })
+  },
+  // The agent marks an item done or filed (with what it was filed as); the person may also drop it.
+  'item-settle'(db, a) {
+    const BY = { agent: ['done', 'filed'], person: ['done', 'dropped'] }
+    const by = a.by === 'person' ? 'person' : 'agent'
+    if (!BY[by].includes(a.state)) return { ok: false, error: `the ${by} settles an item as ${BY[by].join(' or ')}` }
+    if (a.state === 'filed' && !String(a.filed_as ?? '').trim()) return { ok: false, error: 'filed needs filed_as: the id it was filed as' }
+    return tx(db, () => {
+      if (by === 'agent') {
+        const owned = ownershipProblem(db, a.lane, a.token)
+        if (owned) return { ok: false, error: owned }
+      }
+      const it = db.prepare('SELECT * FROM items WHERE id = ?').get(a.id)
+      if (!it || (by === 'agent' && it.lane !== a.lane)) return { ok: false, error: `no item ${a.id} in this session` }
+      if (it.state !== 'open') return { ok: true, already: true, state: it.state }
+      const where = typeof a.where === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(a.where) ? a.where : by === 'agent' ? 'session' : 'pane'
+      db.prepare('UPDATE items SET state = ?, settled_at = ?, settled_by = ?, settled_where = ?, filed_as = ? WHERE id = ?')
+        .run(a.state, now(), by, where, a.state === 'filed' ? String(a.filed_as).trim().slice(0, 80) : null, it.id)
+      event(db, null, it.lane, 'item_settled', { item: it.id, state: a.state, by, where })
+      return { ok: true, id: it.id, state: a.state }
+    })
+  },
+
   'answered-here'(db, a) {
     return tx(db, () => {
       const owned = ownershipProblem(db, a.lane, a.token)
@@ -889,7 +959,8 @@ const commands = {
     const list = { ...commands.list(db, {}), overlay: loadOverlay(), install: queueInstallId(db), paused: isPaused(db, a.lane) }
     if (!own.owner) return { ok: true, ...own, pending: [], watch: [], ...list }
     const watch = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND ${WATCHABLE}`).all(a.lane).map(r => ({ id: r.id, verify_command: r.verify_command }))
-    return { ok: true, ...own, pending: commands.pending(db, a).deliveries, watch, ...list }
+    const items = commands.items(db, { lane: a.lane }).items.length
+    return { ok: true, ...own, pending: commands.pending(db, a).deliveries, watch, items, ...list }
   },
 
   brief(db, a) {
@@ -921,7 +992,7 @@ const commands = {
 }
 
 // Commands that never write: they open the store read-only.
-const READ_ONLY = new Set(['list', 'brief', 'events'])
+const READ_ONLY = new Set(['list', 'brief', 'events', 'items'])
 
 // Any call may carry a third argument: lines the hooks module buffered for diag.log (it cannot
 // append to a file itself), kept apart from the command's own arguments. They are written before

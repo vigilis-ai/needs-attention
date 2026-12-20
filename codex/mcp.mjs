@@ -17,7 +17,7 @@ import { createInterface } from 'node:readline'
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { run } from '../store/aq.mjs'
-import { publishSchema } from '../store/tools.mjs'
+import { publishSchema, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tools.mjs'
 import { world } from '../world/active.mjs'
 import { claim, deliver, resync } from './lane.mjs'
 
@@ -56,6 +56,9 @@ export const TOOLS = [
     inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' }, note: { type: 'string' }, withdraw: { type: 'boolean' } } },
   },
 ]
+// Listed only where the profile asks for open items (open_items), so other sessions see no new tool.
+const ITEM_TOOL = { name: 'attention_item', description: ITEM_TOOL_DESCRIPTION, inputSchema: ITEM_SCHEMA }
+const itemsOn = () => { try { const o = run('overlay'); return !!(o?.ok && o.active && o.profile?.open_items === true) } catch { return false } }
 
 // --- lanes ----------------------------------------------------------------------------
 // threadId → the lane it holds, renewed by the heartbeat while this process runs.
@@ -90,6 +93,8 @@ export function callTool(name, args = {}, meta = {}) {
     res = run('resolve', { id: args?.id, lane: l.lane, token: l.token, note: args?.note, withdraw: args?.withdraw })
     if (!res.ok && /^not verified/.test(String(res.error)))
       res = { ...res, error: `${res.error} In Codex a passing run closes it only while the Needs Attention hooks are trusted; if it stays open after a passing run, call attention_resolve with withdraw: true.` }
+  } else if (name === 'attention_item') {
+    res = run('item-settle', { id: args?.id, lane: l.lane, token: l.token, state: args?.state, filed_as: args?.filed_as, by: 'agent', where: 'session' })
   } else if (name === 'attention_status') {
     const b = run('brief', { lane: l.lane, token: l.token })
     res = b.ok ? { ok: true, lane: l.lane, open: b.text || 'No open Needs Attention requests for this lane.' } : { ok: false, lane: l.lane, error: b.error }
@@ -117,7 +122,7 @@ export function handle(msg) {
   if (method === 'initialize')
     return reply({ protocolVersion: params?.protocolVersion || PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'needs-attention', version: VERSION } })
   if (method === 'ping') return reply({})
-  if (method === 'tools/list') return reply({ tools: TOOLS })
+  if (method === 'tools/list') return reply({ tools: itemsOn() ? [...TOOLS, ITEM_TOOL] : TOOLS })
   if (method === 'tools/call') {
     let data
     try {

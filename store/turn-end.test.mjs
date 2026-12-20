@@ -180,3 +180,11 @@ test('list reads a queue from before cards had a source, which it opens read-onl
   assert.equal(r.ok, true)
   assert.equal(r.requests.find(x => x.id === id).aside, false)
 })
+
+test('profile open_items must be a boolean', () => {
+  const profile = { version: 1, enabled: true, name: 'Pat', preferences: [], reminders: [] }
+  writeFileSync(join(dir, 'profile.json'), JSON.stringify({ ...profile, open_items: true }))
+  assert.equal(aq('overlay').profile.open_items, true)
+  writeFileSync(join(dir, 'profile.json'), JSON.stringify({ ...profile, open_items: 'yes' }))
+  assert.match(aq('overlay').error, /open_items must be a boolean/)
+})

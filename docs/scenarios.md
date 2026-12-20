@@ -43,7 +43,9 @@ S14: a lane belongs to a session id, and the copy gets a lane of its own. The mo
 
 When a rule cannot tell, the card stays open: an extra card costs a dismissal, a lost one costs the decision.
 
-## Open items (proposed, not built)
+## Open items (being built)
+
+Built so far, behind the profile switch `open_items`: getting on and off the list, the agent's turn (grooming step 1), and a count in the status line. Not built yet: the wrap-up card, the digest, tracing to sinks and brokers, and an item that becomes a card. The switch stays off until they are.
 
 Items outnumber decisions, so a card each would bury the decisions. They would go in a list per session, kept in the same local store.
 
