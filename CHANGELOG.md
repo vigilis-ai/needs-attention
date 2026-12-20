@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.1 — 2026-12-20
+
+The pane shows the cards of a queue written by an older version again. 1.5.0 read a column such a
+queue does not have, and listing it failed.
+
 ## 1.5.0 — 2026-12-20
 
 A conversation that carries on under a new session id, as when it is sent to the background or
