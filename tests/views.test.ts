@@ -9,13 +9,13 @@ function fixture(on: any, mode?: string) {
   const clock = mock.clock(on)
   mock.env(on, { AQ_LANE: 'worker-a', AQ_PANE: '1', ...(mode ? { AQ_VIEW: mode } : {}) })
   let cards = [card('own', ['worker-a']), card('shared', ['worker-b', 'worker-a'], 'worker-b'), card('other', ['worker-b'])]
-  const calls: any[] = [], notices: string[] = []
+  const calls: any[] = [], notices: string[] = [], opens: any[] = []
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'test-session' }))
   on('session.messages', () => ({ value: [] }))
   on('tool.register', () => ({ value: undefined }))
   on('command.register', () => ({ value: undefined }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', (_: any, e: any) => { opens.push(e); return { value: { isPlaced: true } } })
   on('ui.notify', (_: any, e: any) => { notices.push(e.text); return { value: { isSent: true, channel: 'client' } } })
   on('process.run', (_: any, e: any) => {
     const cmd = e.argv[3], args = JSON.parse(e.argv[4]); calls.push({ cmd, args })
@@ -24,7 +24,7 @@ function fixture(on: any, mode?: string) {
       : cmd === 'brief' ? { ok: true, text: 'Only worker-a dependencies' } : { ok: true }
     return { value: { exitCode: 0, stdout: JSON.stringify(data), stderr: '' } }
   })
-  return { clock, calls, notices, cards: () => cards, setCards: (next: any[]) => { cards = next } }
+  return { clock, calls, notices, opens, cards: () => cards, setCards: (next: any[]) => { cards = next } }
 }
 async function mount($: any, f: any) {
   await $.session.start({ cwd: '/synthetic', surface: 'terminal', isInteractive: true })
@@ -259,6 +259,39 @@ test('outside fullscreen one key never dismisses many cards: it asks first, and 
   await ui.press({ key: 'dismiss-gone' })
   await ui.press({ key: 'dismiss-confirm' })
   expect(f.calls.filter(c => c.cmd === 'dismiss').map(c => c.args.id)).toEqual(['a', 'b'])
+})
+
+test('outside fullscreen a reply in progress keeps its card when the queue changes or an agent proposes a dismissal', async ($, on) => {
+  const f = fixture(on)
+  await startWith($, f, [card('one', ['worker-a'])])
+  const ui = await inline($)
+  await ui.press({ key: 'reply-one' })
+  f.setCards([{ ...card('nk-zero', ['worker-a']), created_at: '2026-11-14T11:00:00Z' }, card('one', ['worker-a'])])
+  await f.clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: /checkin · Card nk-zero/ })).toBeDefined()
+  expect(await ui.find({ type: 'Input', key: 'input-one' })).toBeDefined()
+  f.opens.length = 0
+  await $.tool.call({ tool: 'mcp__needs-attention__attention_propose_dismiss', ids: ['nk-zero'], reason: 'shipped' } as any)
+  expect(f.opens.length).toBeGreaterThan(0)
+  expect(f.opens.some(o => o.focus)).toBe(false)
+  expect(await ui.find({ type: 'Input', key: 'input-one' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'dismiss-confirm' })).toBeUndefined()
+  await ui.press({ key: 'reply-one' })
+  const confirm = await ui.find({ type: 'Button', key: 'dismiss-confirm' })
+  expect(confirm).toBeDefined()
+  expect(confirm?.props.hotkey).toBeUndefined()
+})
+
+test('outside fullscreen a session that comes back before the confirm keeps its card', async ($, on) => {
+  const f = fixture(on)
+  const at = (id: string, seen: string) => { const c = card(id, ['worker-a']); return { ...c, lanes: c.lanes.map((l: any) => ({ ...l, last_seen: seen })) } }
+  await startWith($, f, [at('a', '2026-11-11T12:00:00Z'), at('b', '2026-11-11T12:00:00Z')])
+  const ui = await inline($)
+  await ui.press({ key: 'dismiss-gone' })
+  f.setCards([at('a', '2026-11-14T11:59:59Z'), at('b', '2026-11-11T12:00:00Z')])
+  await f.clock.advance(2000)
+  await ui.press({ key: 'dismiss-confirm' })
+  expect(f.calls.filter(c => c.cmd === 'dismiss').map(c => c.args.id)).toEqual(['b'])
 })
 
 test('cards from sessions not seen for a day go first, in their own colour, and can be dismissed', async ($, on) => {

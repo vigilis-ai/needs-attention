@@ -88,7 +88,7 @@ declare module 'claude-code' {
       paneRepo: string | null
       showHelp: boolean | null
       /** Cards waiting on the person's Dismiss press (attention_propose_dismiss, /needs-attention dismiss). */
-      pendingDismiss: { ids: string[]; reason: string | null; by: 'you' | 'agent' } | null
+      pendingDismiss: { ids: string[]; reason: string | null; by: 'you' | 'agent'; goneOnly?: boolean } | null
     }
   }
 }

@@ -6,7 +6,8 @@ Outside fullscreen the pane can be answered from the keyboard. It was read-only 
 layout takes no clicks, but it does take keys. `ctrl+x tab` moves the keyboard to the pane, each action
 shows its key (`1: Yes`, `r: Reply`, `f: Defer`), `j` and `k` choose the card, `v` switches between this
 lane and all lanes, and `ctrl+x x` closes the pane (the ✕ cannot be clicked there). Dismissing every
-card from sessions not seen for a day asks for confirmation first. The fullscreen pane works as before.
+card from sessions not seen for a day asks for confirmation first, and no single key confirms a
+dismissal an agent proposed. The fullscreen pane works as before.
 
 ## 1.3.0 — 2026-12-15
 

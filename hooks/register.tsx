@@ -73,7 +73,7 @@ const paneRepo = atom({ plugin: 'needs-attention', key: 'paneRepo' } as const, n
 const paneCursor = atom({ plugin: 'needs-attention', key: 'paneCursor' } as const, null)
 // Cards named for dismissal (by `/needs-attention dismiss` or attention_propose_dismiss), waiting
 // for the person to confirm in the pane. Session-local; nothing closes until they press it.
-type PendingDismiss = { ids: string[]; reason: string | null; by: 'you' | 'agent' }
+type PendingDismiss = { ids: string[]; reason: string | null; by: 'you' | 'agent'; goneOnly?: boolean }
 const pendingDismiss = atom({ plugin: 'needs-attention', key: 'pendingDismiss' } as const, null as PendingDismiss | null)
 // Full help shows the first time a person opens the pane (remembered across sessions in $.store),
 // then only when they press "?". null until read.
@@ -537,7 +537,8 @@ async function stageDismiss($: any, ids: string[], reason: string | null, by: 'y
   const snap = await read($, snapshot)
   const m = matchDismiss(snap?.requests ?? [], ids)
   if (m.found.length) await update($, pendingDismiss, () => ({ ids: m.found.map(r => r.id), reason, by }))
-  const opened = m.found.length ? await openPane($) : null
+  // An agent's proposal never takes the keyboard: the person may be typing.
+  const opened = m.found.length ? await openPane($, by === 'you') : null
   const skipped = [
     ...m.missing.map(id => `${id}: no open card with that id`),
     ...m.refused.map(x => `${x.id}: ${x.why}`),
@@ -767,6 +768,8 @@ async function selectCard($: any, id: string) {
 }
 
 async function toggleReply($: any, id: string) {
+  // Hold the card while its reply is written: a queue update must not move the keys to another.
+  await update($, paneCursor, () => id)
   const next = await update($, replyTo, cur => (cur === id ? null : id))
   // A pressed Button does not take the keyboard; re-opening with focus hands the
   // pane the keys (when the composer is empty) so the autoFocus Input gets them.
@@ -883,10 +886,10 @@ async function seedEmptySession($: any) {
 }
 let seedAsked = false
 
-async function openPane($: any) {
+async function openPane($: any, focus = true) {
     isPaneLane = true
     await initHelp($).catch(() => {})
-    const r = await $.ui.open({ id: PANE, title: 'Needs Attention', focus: true })
+    const r = await $.ui.open({ id: PANE, title: 'Needs Attention', ...(focus ? { focus: true } : {}) })
     kick($)
     if (!seedAsked) { seedAsked = true; seedWanted = true }
     if (r.isPlaced) $.ui.status(paused ? PAUSED_STATUS : undefined)
@@ -1483,8 +1486,12 @@ async function renderPane($: any, e: any) {
   }
 
   // Only cards still open: one closed meanwhile drops out, and an empty list closes the box.
-  const staged = (pendingRef?.ids ?? []).map(id => snap.requests.find(r => r.id === id)).filter((r): r is NkRequest => !!r && r.kind !== 'approval' && !['resolved', 'superseded', 'withdrawn'].includes(r.state))
-  const pending = staged.length ? pendingRef : null
+  const staged = (pendingRef?.ids ?? []).map(id => snap.requests.find(r => r.id === id)).filter((r): r is NkRequest => !!r && r.kind !== 'approval' && !['resolved', 'superseded', 'withdrawn'].includes(r.state)
+    // Staged as not seen: a session that came back keeps its card.
+    && (!pendingRef?.goneOnly || isGone(r, now)))
+  // Outside fullscreen the confirm box takes the card's place, so it waits for an open reply.
+  const isReplying = keyOnly && !!selected && replying === selected.id
+  const pending = staged.length && !isReplying ? pendingRef : null
   const waiting = open.filter(r => r.kind !== 'approval' && r.state === 'awaiting_human' && !isGone(r, now)).length
   // null: not read yet (a pane opened without /needs-attention); show it rather than hide it.
   const help = (await read($, showHelp)) !== false
@@ -1554,7 +1561,7 @@ async function renderPane($: any, e: any) {
             const ring = [null, ...repos], next = ring[(ring.indexOf(repo) + 1) % ring.length]
             return <Button key="repo-next" plain hotkey="g" label={`Repo: ${next ?? 'every repo'}`} onPress={pressed($, 'repo-next', () => selectRepo($, next))} />
           })()}
-          {gone.length > 0 && <Button key="dismiss-gone" plain hotkey="z" label={`Dismiss ${gone.length} not seen`} onPress={pressed($, 'dismiss-gone', () => update($, pendingDismiss, () => ({ ids: gone.map(r => r.id), reason: 'session not seen for a day', by: 'you' as const })))} />}
+          {gone.length > 0 && <Button key="dismiss-gone" plain hotkey="z" label={`Dismiss ${gone.length} not seen`} onPress={pressed($, 'dismiss-gone', () => update($, pendingDismiss, () => ({ ids: gone.map(r => r.id), reason: 'session not seen for a day', by: 'you' as const, goneOnly: true })))} />}
           <Button key="copy-all" plain hotkey="y" label="Copy all" onPress={pressed($, 'copy-all', () => copyAll($, open, view, surface, repo))} />
           <Button key="help" plain hotkey="h" label={help ? 'Hide help' : 'Help'} onPress={pressed($, 'help', () => update($, showHelp, cur => cur === false))} />
         </Box>
@@ -1576,8 +1583,9 @@ async function renderPane($: any, e: any) {
             {pending.reason && <Text {...fit}>Why: {pending.reason}</Text>}
             {rs.map(r => <Text key={`pending-${r.id}`} {...fit}><Text dimColor>{`${r.id} · ${repoOf(r)} · `}</Text>{stripMd(r.title)}</Text>)}
             <Text dimColor {...fit}>Closes them for every lane as withdrawn. Nothing is delivered to their sessions.</Text>
+            {keyOnly && pending.by === 'agent' && <Text dimColor>No key confirms an agent's proposal: press Tab to reach Dismiss, then Enter.</Text>}
             <Box flexDirection="row" columnGap={keyOnly ? 2 : 1}>
-              <Button key="dismiss-confirm" label={`Dismiss ${n}`} variant="primary" {...kb('y')} onPress={pressed($, 'dismiss-confirm', () => confirmDismiss($, rs, pending))} />
+              <Button key="dismiss-confirm" label={`Dismiss ${n}`} variant="primary" {...(pending.by === 'you' ? kb('y') : keyOnly ? { plain: true } : {})} onPress={pressed($, 'dismiss-confirm', () => confirmDismiss($, rs, pending))} />
               <Button key="dismiss-cancel" label="Cancel" {...kb('n')} onPress={pressed($, 'dismiss-cancel', () => update($, pendingDismiss, () => null))} />
             </Box>
           </Box>
