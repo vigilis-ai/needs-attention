@@ -19,7 +19,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { NkRequest, NkSnapshot, NkLane } from '../types'
-import { endingTail, missedCardOf, notAReply, parseBriefLine, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
+import { endingTail, leftNote, missedCardOf, parseBriefLine, replacedBy, settledBy, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
 import type { TurnEndCard } from './detect.ts'
 import * as trace from './trace.ts'
 import { AUTH_FAILURE, AUTH_HINT, briefPrompt, publishSchema } from '../store/tools.mjs'
@@ -158,6 +158,8 @@ const acked = new Set<string>()
 let appendedThisTurn: { id: string; rev: number }[] = []
 let publishedThisTurn = false
 let lastRequests: NkRequest[] = []
+// A card this session posted that the last sync has not listed yet.
+let unlisted = ''
 
 const openTurnEndCards = () =>
   lastRequests.filter(r => r.source === 'turn-end' && r.origin_lane === lane && (!r.response || r.response === 'defer') &&
@@ -183,7 +185,7 @@ async function publishTurnEndCard($: any, c: TurnEndCard, text: string, label?: 
     kind: 'decision', ask_type: c.goAhead ? 'go-ahead' : 'choice', source: 'turn-end',
     title: c.title, ask: c.ask,
     blocked: 'this conversation', continues: 'nothing: the session waits for your answer',
-    defer_consequence: 'this conversation stays paused', supersedes: openTurnEndCards()[0]?.id,
+    defer_consequence: 'this conversation stays paused', supersedes: replacedBy(openTurnEndCards(), c)?.id,
     ...(c.options ? { options: c.options } : {}),
     ...(c.brief ? {
       recommendation: c.brief.recommendation, impact: c.brief.impact, reversible: c.brief.reversible, stage: c.brief.stage, work_type: c.brief.work_type,
@@ -195,7 +197,8 @@ async function publishTurnEndCard($: any, c: TurnEndCard, text: string, label?: 
     lane, token, session: await $.session.id(), cwd,
   })
   if (!res.ok) dlog($, `needs-attention: turn-end card not posted: ${res.error}`)
-  else await aq($, 'ending', { id: res.id, text: endingTail(text), ...(label ? { label } : {}) }).catch(() => {})
+  else unlisted = String(res.id)
+  if (res.ok) await aq($, 'ending', { id: res.id, text: endingTail(text), ...(label ? { label } : {}) }).catch(() => {})
   kick($)
   return res
 }
@@ -500,7 +503,7 @@ async function setPaused($: any, on: boolean) {
 
 async function missed($: any) {
   if (!lane) return { text: 'needs-attention: this session has no lane yet; try again in a moment.' }
-  const open = openTurnEndCards()[0]
+  const open = openTurnEndCards().find(r => !r.aside)
   if (open) return { text: `needs-attention: ${open.id} is already open for this session ("${stripMd(open.title)}"). Nothing raised.` }
   const msgs = await $.session.messages().catch(() => [])
   const reply = [...(Array.isArray(msgs) ? msgs : [])].reverse().find((m: any) => m?.role === 'assistant' && typeof m.text === 'string' && m.text.trim())
@@ -705,6 +708,7 @@ async function poll($: any) {
     if (isOwner) warnedNotOwner = false
     watch = s.watch
     lastRequests = s.requests ?? []
+    if (lastRequests.some(r => r.id === unlisted)) unlisted = ''
     if (isOwner && typeof s.paused === 'boolean' && s.paused !== paused) {
       paused = s.paused
       $.ui.status(paused ? PAUSED_STATUS : undefined)
@@ -1457,6 +1461,7 @@ async function renderPane($: any, e: any) {
         {answerable && !tight && <Text dimColor>If deferred: {r.defer_consequence}</Text>}
         {r.verify_command && <Text dimColor>Agent will recheck: {r.verify_command}</Text>}
         {r.note && <Text color="red">{r.note}</Text>}
+        {r.aside && <Text dimColor>Asked earlier. You have answered a later question from this session since.</Text>}
         {r.response && (
           <Text color="cyan">You: {r.response}{r.response_text ? ` — “${r.response_text}”` : ''} ({ago(r.responded_at)})</Text>
         )}
@@ -1720,18 +1725,32 @@ export const register: Register = on => {
     if (!(await whenReady($)) || dormant) return next(e)
     if (e.command) return next(e)
     const t0 = trace.tick()
-    // Typed into the session: a question posted from the end of the last turn was answered here.
-    if (e.origin.kind === 'composer' && !DELIVERY_TAG.test(e.text) && !notAReply(e.text) && openTurnEndCards().length) {
-      await aq($, 'answered-here', { lane, token })
-      kick($)
-      // The broker moves on every open turn-end ask whose marker differs from the one sent. A
-      // position derived from the message count can collide with an ask's own marker (a resumed
-      // session counts differently), so send one no ask carries.
-      if (edgeState.server && !net.offlineSince && openTurnEndCards().some(r => !r.local)) void edgeCall($, 'edge_moved_on', { sessionId: await $.session.id(), marker: `typed-${Date.now()}` }).catch(() => {})
+    // Typed into the session: an answer closes the question it answers; a question back leaves it
+    // open, and so do the older ones the person has not answered (docs/scenarios.md S1, S2, S7).
+    let left = ''
+    if (e.origin.kind === 'composer' && !DELIVERY_TAG.test(e.text)) {
+      // The last sync may predate the card the turn just ended on: read the queue as it is now.
+      if (unlisted || openTurnEndCards().length) {
+        const fresh = await aq($, 'list', {})
+        if (Array.isArray(fresh.requests)) lastRequests = fresh.requests
+      }
+      const open = openTurnEndCards()
+      const settled = settledBy(open, e.text)
+      if (!paused) left = leftNote(settled.left)
+      if (settled.close.length) {
+        await aq($, 'answered-here', { lane, token, ids: settled.close.map(r => r.id) })
+        kick($)
+        // The broker moves on every open turn-end ask whose marker differs from the one sent, so it
+        // is told only when none stays open here; otherwise the closed one's final state goes with
+        // the next sync (brokerPublish). A position derived from the message count can collide with
+        // an ask's own marker (a resumed session counts differently), so send one no ask carries.
+        if (!settled.left.length && edgeState.server && !net.offlineSince && open.some(r => !r.local)) void edgeCall($, 'edge_moved_on', { sessionId: await $.session.id(), marker: `typed-${Date.now()}` }).catch(() => {})
+      }
     }
     const overlay = await aq($, 'overlay', {})
     const context = [...(e.context ?? [])]
     if (overlay.ok && overlay.active) context.push(overlay.text)
+    if (left) context.push(left)
     if (needsBrief && e.origin.kind === 'composer') {
       const b = await aq($, 'brief', { lane })
       if (b.ok) {

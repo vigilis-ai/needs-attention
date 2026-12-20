@@ -304,8 +304,8 @@ function message(r) {
   const note = r.response_text ? ` the user's note: "${r.response_text}".` : ''
   if (r.source === 'turn-end')
     return r.response === 'defer'
-      ? `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user saw the question you ended your last turn with ("${r.title}") in their queue and DEFERRED it.${note} Continue with anything that does not depend on it. No need to call attention_resolve.`
-      : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered, from their queue, the question you ended your last turn with ("${r.title}"): "${r.response_text ?? ''}". Carry on from their answer. This card was posted for you; it closes by itself, no need to call attention_resolve.`
+      ? `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user saw the question you ended a turn with ("${r.title}") in their queue and DEFERRED it.${note} Continue with anything that does not depend on it. No need to call attention_resolve.`
+      : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered, from their queue, the question you ended a turn with ("${r.title}"): "${r.response_text ?? ''}". Carry on from their answer. This card was posted for you; it closes by itself, no need to call attention_resolve.`
   const ack = ` When you have acted on it, call attention_resolve with id ${r.id}.`
   if (r.response === 'defer')
     return (
@@ -715,8 +715,11 @@ const commands = {
     return tx(db, () => {
       const owned = ownershipProblem(db, a.lane, a.token)
       if (owned) return { ok: false, error: owned }
-      const rows = db.prepare(`SELECT * FROM requests WHERE origin_lane = ? AND source = 'turn-end' AND ${OPEN}
+      const open = db.prepare(`SELECT * FROM requests WHERE origin_lane = ? AND source = 'turn-end' AND ${OPEN}
                                AND (response IS NULL OR response = 'defer')`).all(a.lane)
+      // ids: the cards the reply settled (hooks/detect.ts settledBy); the lane's others stay open.
+      // Without ids, every open one closes.
+      const rows = Array.isArray(a.ids) ? open.filter(r => a.ids.includes(r.id)) : open
       const t = now()
       for (const r of rows) {
         db.prepare(`UPDATE requests SET response = 'reply', response_text = '(answered in the session)', responded_at = ?,
@@ -789,11 +792,16 @@ const commands = {
   list(db, a) {
     const reqs = db.prepare(`SELECT * FROM requests ${a.all ? '' : `WHERE ${OPEN}`} ORDER BY created_at`).all()
     const lanes = Object.fromEntries(db.prepare('SELECT * FROM lanes').all().map(l => [l.lane, l]))
+    // The last end-of-turn question of each lane that was answered or closed, wherever that happened.
+    // An open one asked before it is aside: the person has gone past it.
+    const past = Object.fromEntries(db.prepare(`SELECT origin_lane, MAX(created_at) AS at FROM requests WHERE source = 'turn-end'
+      AND (state IN ('resolved','withdrawn') OR (response IS NOT NULL AND response != 'defer')) GROUP BY origin_lane`).all().map(p => [p.origin_lane, p.at]))
     return {
       ok: true,
       now: now(),
       requests: reqs.map(r => ({
         ...r,
+        aside: r.source === 'turn-end' && (past[r.origin_lane] ?? '') > r.created_at,
         options: r.options ? JSON.parse(r.options) : null,
         attrs: r.attrs ? JSON.parse(r.attrs) : null,
         brief: r.brief ? JSON.parse(r.brief) : null,

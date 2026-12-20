@@ -38,6 +38,8 @@ export type NkRequest = {
   origin_lane: string
   state: 'awaiting_human' | 'human_responded' | 'awaiting_verification' | 'rechecking' | 'resolved' | 'deferred' | 'superseded' | 'withdrawn'
   rev: number
+  /** An end-of-turn question asked before one that has since been answered or closed. */
+  aside?: boolean
   note: string | null
   response: string | null
   response_text: string | null
