@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A conversation that carries on under a new session id, as when it is sent to the background or
+branched, keeps its open cards: it joins them, both sessions show them, and an answer in either
+closes them. Before, the cards stayed with the old session, and the new one showed nothing waiting.
+
 Two ways an end-of-turn card was lost are fixed, in Claude Code and Codex. A question typed back
 ("why?") no longer closes the card as answered: the decision stays open until you answer it. A new
 question replaces an open card only when it asks the same thing; a different one gets its own card,

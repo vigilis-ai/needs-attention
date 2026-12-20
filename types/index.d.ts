@@ -84,6 +84,8 @@ declare module 'claude-code' {
       ownerToken: string | null
       processStarted: number | null
       laneIdentity: string | null
+      /** This conversation's lane and session, kept with the conversation so a copy finds them. */
+      keptLane: { lane: string; session: string } | null
       paneView: 'lane' | 'all' | 'insights' | null
       /** The Insights view: local report (store/insights.mjs), broker figures, replies still being judged. */
       insights: { days: number; report: any; broker: any; judging: number; at: number } | null

@@ -132,4 +132,9 @@ export default [
     ['agent', 'The build passed.\n\nShould I tag the release?'],
     ['you', 'git status'],
   ], open: ['Should I tag the release?'] },
+  { id: 'S14', name: 'the conversation goes on under a new session id', steps: [
+    ['agent', 'The old photo folder holds 4 GB.\n\nShould I delete the old photo folder?'],
+    ['copy'],
+    ['you', 'yes'],
+  ], open: [], not: { claude: 'tests/carry.test.ts plays the copy', codex: 'Codex does not copy a thread; store/turn-end.test.mjs covers the store' } },
 ]

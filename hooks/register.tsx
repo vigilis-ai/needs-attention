@@ -64,6 +64,10 @@ const ownerToken = atom({ plugin: 'needs-attention', key: 'ownerToken' } as cons
 // on one conversation, the newer holds the lane.
 const processStarted = atom({ plugin: 'needs-attention', key: 'processStarted' } as const, null)
 const laneIdentity = atom({ plugin: 'needs-attention', key: 'laneIdentity' } as const, null)
+// This conversation's lane and session, kept with the conversation (lasts: transcript): a copy of it
+// under a new session id finds the session it came from here (S14).
+const keptLane = atom({ plugin: 'needs-attention', key: 'keptLane' } as const, null)
+let carryFrom: { lane: string; session: string } | null = null
 // Session-local display state. Never sent to the queue or used for delivery.
 const paneView = atom({ plugin: 'needs-attention', key: 'paneView' } as const, null)
 // In All lanes, the one repo shown (null: every repo). Session-local like the view.
@@ -162,7 +166,7 @@ let lastRequests: NkRequest[] = []
 let unlisted = ''
 
 const openTurnEndCards = () =>
-  lastRequests.filter(r => r.source === 'turn-end' && r.origin_lane === lane && (!r.response || r.response === 'defer') &&
+  lastRequests.filter(r => r.source === 'turn-end' && r.lanes.some(l => l.lane === lane && l.outcome === 'open') && (!r.response || r.response === 'defer') &&
     !['resolved', 'superseded', 'withdrawn'].includes(r.state))
 
 async function postTurnEndCard($: any, text: string) {
@@ -709,6 +713,13 @@ async function poll($: any) {
     watch = s.watch
     lastRequests = s.requests ?? []
     if (lastRequests.some(r => r.id === unlisted)) unlisted = ''
+    if (isOwner && carryFrom) {
+      const from = carryFrom
+      carryFrom = null
+      const c = await aq($, 'carry', { lane, token, session: await $.session.id(), cwd, from_lane: from.lane, from_session: from.session })
+      diag.note('carry', c.ok ? `joined ${c.carried.length} open card(s) of ${from.lane}, the session this conversation was copied from` : `not carried: ${c.error}`)
+      if (c.ok && c.carried.length) lastRequests = (await aq($, 'list', {})).requests ?? lastRequests
+    }
     if (isOwner && typeof s.paused === 'boolean' && s.paused !== paused) {
       paused = s.paused
       $.ui.status(paused ? PAUSED_STATUS : undefined)
@@ -1170,7 +1181,12 @@ async function wake($: any) {
       lane = identity.lane
     }
     await update($, laneIdentity, () => lane)
-    diag.setContext({ lane, session: String(await $.session.id()) })
+    const sessionId = String(await $.session.id())
+    const kept = await read($, keptLane)
+    if (kept && typeof kept.lane === 'string' && typeof kept.session === 'string' && kept.session !== sessionId && kept.lane !== lane)
+      carryFrom = { lane: kept.lane, session: kept.session }
+    await update($, keptLane, () => ({ lane, session: sessionId }), { lasts: 'transcript' }).catch(() => {})
+    diag.setContext({ lane, session: sessionId })
     diag.note('start', `session start in ${cwd}`)
     isPaneLane = (await $.env.get('AQ_PANE')) === '1'
     if ((await read($, paneView)) === null) {

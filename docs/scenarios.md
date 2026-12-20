@@ -28,11 +28,11 @@ Each scenario is played by the tests from invented conversations in `tests/sampl
 | S11 | Answers a host's question dialog in part, or dismisses it | What was not answered stays open | No test yet |
 | S12 | Answers from the pane while typing in the session | The pane's answer is delivered; nothing closes twice | Works |
 | S13 | Types a terminal command or a path | Not a reply: the card stays open | Works |
-| S14 | Sends the conversation to the background, or branches it, so it goes on under a new session id | Its cards and items go with it, or both sessions show them | No test yet |
+| S14 | Sends the conversation to the background, or branches it, so it goes on under a new session id | Its cards and items go with it, or both sessions show them | Works |
 
 A **Gap** has at least one sample showing what is missed today (`items` and `gap` in the samples). S3 works when the person moves on with a question. An instruction about something else still reads as an answer.
 
-S14 is not handled: a lane belongs to a session id, so the card stays with the old one. The conversation that carries on shows nothing waiting, and answering there does not close the card.
+S14: a lane belongs to a session id, and the copy gets a lane of its own. The mod keeps the conversation's lane and session with the conversation, so the copy finds them when it starts and joins the open cards of the session it came from. Both sessions then show those cards, and an answer in either closes them. Claude Code does not say whether a copy was sent to the background or branched, so both are handled the same way. A resume inside a running process (`/resume`) is not covered yet.
 
 ## Rules the cards follow
 
