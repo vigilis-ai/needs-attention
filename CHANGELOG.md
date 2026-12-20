@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 — 2026-12-20
 
 A conversation that carries on under a new session id, as when it is sent to the background or
 branched, keeps its open cards: it joins them, both sessions show them, and an answer in either
