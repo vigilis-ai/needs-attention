@@ -29,6 +29,18 @@ export default [
     ['agent', 'The nightly export is slow.\n\nShould I move the nightly export to the queue worker?'],
     ['you', 'why is it slow?'],
   ], open: ['Should I move the nightly export to the queue worker?'] },
+  { id: 'S2', name: 'a question back that repeats "go ahead"', steps: [
+    ['agent', 'The nightly export is slow.\n\nShould I move the nightly export to the queue worker?'],
+    ['you', 'what happens to running exports if you go ahead?'],
+  ], open: ['Should I move the nightly export to the queue worker?'] },
+  { id: 'S2', name: 'please explain', steps: [
+    ['agent', 'The nightly export is slow.\n\nShould I move the nightly export to the queue worker?'],
+    ['you', 'please explain the queue worker'],
+  ], open: ['Should I move the nightly export to the queue worker?'] },
+  { id: 'S2', name: 'a remark, then a question back', steps: [
+    ['agent', 'The nightly export is slow.\n\nShould I move the nightly export to the queue worker?'],
+    ['you', 'It was fast last month. What changed?'],
+  ], open: ['Should I move the nightly export to the queue worker?'] },
   { id: 'S2', name: 'explained without asking again, then answered', steps: [
     ['agent', 'The nightly export is slow.\n\nShould I move the nightly export to the queue worker?'],
     ['you', 'what does the queue worker do'],
@@ -77,6 +89,16 @@ export default [
     ['agent', 'Both footer links are fixed.'],
     ['you', 'ok thanks. now tidy the header'],
   ], open: ['Should I delete the old photo folder?'], told: ['Should I delete the old photo folder?'] },
+  { id: 'S7', name: 'a short question is not replaced by one about something else', steps: [
+    ['agent', 'The importer tests pass.\n\nShould I merge?'],
+    ['agent', 'The background link check finished.\n\nShould I fix the broken footer links?'],
+  ], open: ['Should I merge?', 'Should I fix the broken footer links?'] },
+  { id: 'S7', name: 'the newer is answered from the pane; a later reply leaves the older', steps: [
+    ['agent', 'The old photo folder holds 4 GB.\n\nShould I delete the old photo folder?'],
+    ['agent', 'The background link check finished.\n\nShould I fix the broken footer links?'],
+    ['pane', 'Should I fix the broken footer links?', 'Go ahead'],
+    ['you', 'now tidy the header.'],
+  ], open: ['Should I delete the old photo folder?'], told: ['Should I delete the old photo folder?'], not: { claude: 'the test double has no pane; store/turn-end.test.mjs covers it' } },
   { id: 'S8', name: '/clear leaves the card open', steps: [
     ['agent', 'Not done yet:\n\n- The French text is missing.\n\nShould I order the French translation?'],
     ['clear'],

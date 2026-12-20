@@ -317,30 +317,36 @@ export function notAReply(text: string): boolean {
 // 'question': they only asked something ("why?", "what are the 3 ideas?"), so the decision is still
 // theirs and the card stays open. 'answer': anything else, which settles the question the turn
 // ended on. 'none': not a reply at all. A reply that starts with a yes or a no, or names one of the
-// card's options, is an answer even when the rest of it asks something.
+// card's options, is an answer even when the rest of it asks something. One that ends on a question
+// is a question back: when the two cannot be told apart, the card stays.
 const YES_NO = /^\W*(y|yes|yep|yeah|yup|no|nope|ok|okay|sure|go|agreed?|approved?|please|sounds good|do (it|that|this|both|all))\b/i
-const ASKS = /^\W*(and |but |so |sorry,? |wait,? |hmm,? )*((what|why|how|which|where|who)('s|s)?( \w+)? (is|are|was|were|do|does|did|would|will|can|could|should|has|have|happens|about|else)\b|(what's|whats|how's|who's|where's)\b|why\W*$|(can|could) you (explain|clarify|elaborate)\b|I (don't|do not) (understand|follow|get)\b)/i
+const ASKS = /^\W*(and |but |so |please |sorry,? |wait,? |hmm,? )*((what|why|how|which|where|who)('s|s)?( \w+)? (is|are|was|were|do|does|did|would|will|can|could|should|has|have|happens|about|else)\b|(what's|whats|how's|who's|where's)\b|why\W*$|((can|could) you )?(explain|clarify|elaborate)\b|tell me (what|why|how|which|where|who|more)\b|I (don't|do not) (understand|follow|get)\b)/i
 export function replyKind(text: string, options: string[] = []): 'none' | 'question' | 'answer' {
   if (!(text ?? '').trim() || notAReply(text)) return 'none'
   const t = text.replace(/<pasted_content\b[\s\S]*?(<\/pasted_content[^>]*>|$)/g, ' ').replace(/https?:\/\/\S+/g, ' ').trim()
-  if (!t || YES_NO.test(t)) return 'answer'
+  if (!t) return 'answer'
+  if (/^\W*please\b/i.test(t) && ASKS.test(t)) return 'question'
+  if (YES_NO.test(t)) return 'answer'
   const low = t.toLowerCase()
-  if (options.some(o => o.trim().length > 2 && low.includes(o.trim().toLowerCase()))) return 'answer'
+  // "Go ahead" is every go-ahead card's option, not a choice the words name ("what if we go ahead?").
+  if (!ASKS.test(t) && options.some(o => o.trim().length > 2 && !/^go ahead$/i.test(o.trim()) && low.includes(o.trim().toLowerCase()))) return 'answer'
   const parts = t.split(/(?<=[.!?])\s+|\n+/).map(x => x.trim()).filter(x => /[A-Za-z0-9]/.test(x))
-  return parts.length && parts.every(x => /\?\W*$/.test(x) || ASKS.test(x)) ? 'question' : 'answer'
+  const last = parts.at(-1) ?? ''
+  return /\?\W*$/.test(last) || ASKS.test(last) ? 'question' : 'answer'
 }
 
 // Whether a new end-of-turn question is the one an open card already asks, put again or reworded.
 // Only then does it replace that card; a different question gets a card beside it (S7). Compared on
 // the words that name the work. A title with too few of them ("Should I go ahead?") is compared on
-// its whole text, and when that names nothing either, the newer one replaces it.
+// its whole text; one whose whole text names nothing is replaced, since nothing says what it asked.
 const COMMON = new Set(('about after again also another anything because been before being both could does doing done each every first from give have here into just keep know like make more most much need next once only other over please ready same shall should some still than that them then there these they this those through until want well were what when where which while will with without would your yours ' +
   'ahead build start decision question').split(' '))
 const namingWords = (t: string) => new Set((stripMd(t).toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? []).filter(w => (w.length > 3 || /\d/.test(w)) && !COMMON.has(w)))
 export function sameQuestion(open: { title: string; ask?: string | null }, next: { title: string; ask?: string | null }): boolean {
+  if (stripMd(open.title).trim().toLowerCase() === stripMd(next.title).trim().toLowerCase()) return true
   let was = namingWords(open.title)
   if (was.size < 2) was = namingWords(`${open.title} ${open.ask ?? ''}`)
-  if (was.size < 2) return true
+  if (!was.size) return true
   const now = namingWords(`${next.title} ${next.ask ?? ''}`)
   return [...was].filter(w => now.has(w)).length / was.size >= 0.5
 }
@@ -351,14 +357,14 @@ const newestFirst = <T extends OpenCard>(open: T[]) => open.map((r, i) => ({ r, 
 export const replacedBy = <T extends OpenCard>(open: T[], next: { title: string; ask?: string | null }): T | undefined =>
   newestFirst(open).find(r => sameQuestion(r, next))
 // What a typed reply does to the session's open end-of-turn cards: an answer closes the one the
-// person was looking at, the newest. The others it leaves are set aside (the store notes it on
-// them): the person has answered past them, so no later reply closes one by accident. Only an answer
-// to the card itself, a dismissal, the agent (leftNote) or the same question asked again does.
-export const SET_ASIDE = 'left open: a later question was answered first'
-export function settledBy<T extends OpenCard & { note?: string | null }>(open: T[], text: string): { close: T[]; left: T[] } {
+// person was looking at, the newest. One asked before a question that has since been answered or
+// closed, anywhere, is aside (the store works it out: list): the person has gone past it, so no later
+// reply closes it by accident. Only an answer to the card itself, a dismissal, the agent (leftNote)
+// or the same question asked again does.
+export function settledBy<T extends OpenCard & { aside?: boolean }>(open: T[], text: string): { close: T[]; left: T[] } {
   const sorted = newestFirst(open)
-  const aside = sorted.filter(r => r.note === SET_ASIDE)
-  const [current, ...older] = sorted.filter(r => r.note !== SET_ASIDE)
+  const aside = sorted.filter(r => r.aside)
+  const [current, ...older] = sorted.filter(r => !r.aside)
   const kind = replyKind(text, current?.options ?? [])
   if (kind === 'none') return { close: [], left: [] }
   return current && kind === 'answer' ? { close: [current], left: [...older, ...aside] } : { close: [], left: aside }

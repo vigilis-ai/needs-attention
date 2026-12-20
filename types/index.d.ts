@@ -38,6 +38,8 @@ export type NkRequest = {
   origin_lane: string
   state: 'awaiting_human' | 'human_responded' | 'awaiting_verification' | 'rechecking' | 'resolved' | 'deferred' | 'superseded' | 'withdrawn'
   rev: number
+  /** An end-of-turn question asked before one that has since been answered or closed. */
+  aside?: boolean
   note: string | null
   response: string | null
   response_text: string | null
@@ -77,6 +79,7 @@ declare module 'claude-code' {
     'needs-attention': {
       snapshot: Shaped<NkSnapshot | null>
       replyTo: string | null
+      paneCursor: string | null
       flash: string | null
       ownerToken: string | null
       processStarted: number | null
@@ -87,7 +90,7 @@ declare module 'claude-code' {
       paneRepo: string | null
       showHelp: boolean | null
       /** Cards waiting on the person's Dismiss press (attention_propose_dismiss, /needs-attention dismiss). */
-      pendingDismiss: { ids: string[]; reason: string | null; by: 'you' | 'agent' } | null
+      pendingDismiss: { ids: string[]; reason: string | null; by: 'you' | 'agent'; goneOnly?: boolean } | null
     }
   }
 }

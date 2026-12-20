@@ -89,12 +89,12 @@ export async function handle(event, input, env = process.env) {
   }
 
   if (event === 'prompt') {
-    const { settledBy, leftNote, SET_ASIDE } = await import('../hooks/detect.ts')
+    const { settledBy, leftNote } = await import('../hooks/detect.ts')
     const typed = String(input.prompt ?? '')
     // A slash command (/clear, /compact focus on tests) is not an answer to the card.
     // A question back is not one either, and an answer closes only the question it answers.
     const settled = SLASH_COMMAND.test(typed) ? { close: [], left: [] } : settledBy(openTurnEndCards(l), typed)
-    if (settled.close.length) run('answered-here', { lane: l.lane, token: l.token, ids: settled.close.map(r => r.id), aside: SET_ASIDE })
+    if (settled.close.length) run('answered-here', { lane: l.lane, token: l.token, ids: settled.close.map(r => r.id) })
     if (paused) return null
     return context('UserPromptSubmit', [...guidance(s.overlay), leftNote(settled.left), answersText(deliver(l, s.pending ?? [], [], { via: 'codex-prompt' }))])
   }

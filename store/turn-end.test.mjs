@@ -76,14 +76,26 @@ test('answered in the session: open turn-end cards of the lane close with the ti
   assert.equal(card(agent.id).state, 'awaiting_human')
 })
 
-test('a reply that settles one card leaves the others open, noted, and answerable from the queue', () => {
+test('a reply that settles one card leaves the others open, aside, and answerable from the queue', () => {
   const a = pub({ title: 'Export as CSV?' }).id, b = pub({ title: 'Delete the old branches?' }).id
-  assert.deepEqual(aq('answered-here', { lane: 'web', ids: [b], aside: 'left open' }).closed, [b])
+  assert.deepEqual(aq('answered-here', { lane: 'web', ids: [b] }).closed, [b])
   assert.equal(card(b).state, 'resolved')
   assert.equal(card(a).state, 'awaiting_human')
-  assert.equal(card(a).note, 'left open')
+  assert.equal(card(a).aside, true)
   assert.equal(aq('respond', { id: a, rev: card(a).rev, response: 'reply', text: 'CSV is fine' }).ok, true)
   assert.match(aq('pending', { lane: 'web' }).deliveries[0].message, /CSV is fine/)
+})
+
+test('an older card is aside once a later one is answered or closed anywhere, and deferring it keeps it aside', () => {
+  for (const close of [id => aq('respond', { id, rev: 1, response: 'reply', text: 'yes' }), id => aq('not-a-question', { id, rev: 1 }), id => aq('dismiss', { id })]) {
+    const a = pub({ title: 'Export as CSV?' }).id, b = pub({ title: 'Delete the old branches?' }).id
+    assert.equal(card(a).aside, false)
+    assert.equal(close(b).ok, true)
+    assert.equal(card(a).aside, true)
+    aq('respond', { id: a, rev: card(a).rev, response: 'defer' })
+    assert.equal(card(a).aside, true)
+    aq('dismiss', { id: a })
+  }
 })
 
 test('profile auto_cards must be a boolean and is returned with the profile', () => {

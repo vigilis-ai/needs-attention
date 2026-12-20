@@ -19,8 +19,10 @@ function world(on: any) {
   on('turn.complete', () => ({ text: '' }))
   on('process.run', (_: any, e: any) => {
     const cmd = e.argv[3], a = JSON.parse(e.argv[4])
-    const open = cards.filter(c => c.state === 'awaiting_human')
+    const past = Math.max(-1, ...cards.map((c, i) => (c.state === 'resolved' ? i : -1)))
+    const open = cards.filter(c => c.state === 'awaiting_human').map(c => Object.assign(c, { aside: cards.indexOf(c) < past }))
     let data: any = { ok: true }
+    if (cmd === 'list') data = { ok: true, requests: open }
     if (cmd === 'sync') data = { ok: true, owner: true, now: '2026-11-18T10:00:01Z', requests: open, pending: [], watch: [] }
     if (cmd === 'overlay') data = { ok: true, active: true, text: 'Guidance.', profile: { version: 1, enabled: true, name: 'Pat', preferences: [], reminders: [], auto_cards: true } }
     if (cmd === 'publish') {
@@ -29,7 +31,7 @@ function world(on: any) {
       cards.push(turnEndCard({ id, title: a.title, ask: a.ask, options: a.options ?? null, created_at: new Date(Date.UTC(2026, 10, 18, 10, cards.length)).toISOString() }))
       data = { ok: true, id, rev: 1, deduped: false }
     }
-    if (cmd === 'answered-here') for (const c of open) { if (a.ids.includes(c.id)) c.state = 'resolved'; else c.note = a.aside }
+    if (cmd === 'answered-here') for (const c of open) if (a.ids.includes(c.id)) c.state = 'resolved'
     return { value: { exitCode: 0, stdout: JSON.stringify(data), stderr: '' } }
   })
   return w

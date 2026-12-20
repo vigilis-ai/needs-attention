@@ -717,15 +717,10 @@ const commands = {
       if (owned) return { ok: false, error: owned }
       const open = db.prepare(`SELECT * FROM requests WHERE origin_lane = ? AND source = 'turn-end' AND ${OPEN}
                                AND (response IS NULL OR response = 'defer')`).all(a.lane)
-      // ids: the cards the reply settled; the lane's others stay open, noted as answered past
-      // (hooks/detect.ts settledBy). Without ids, every open one closes.
+      // ids: the cards the reply settled (hooks/detect.ts settledBy); the lane's others stay open.
+      // Without ids, every open one closes.
       const rows = Array.isArray(a.ids) ? open.filter(r => a.ids.includes(r.id)) : open
       const t = now()
-      if (rows.length && a.aside) for (const r of open) {
-        if (rows.includes(r) || r.note === a.aside) continue
-        db.prepare('UPDATE requests SET note = ?, updated_at = ? WHERE id = ?').run(String(a.aside).slice(0, 200), t, r.id)
-        event(db, r.id, a.lane, 'set_aside', {})
-      }
       for (const r of rows) {
         db.prepare(`UPDATE requests SET response = 'reply', response_text = '(answered in the session)', responded_at = ?,
                     rev = rev + 1, note = 'answered in the session', updated_at = ? WHERE id = ?`).run(t, t, r.id)
@@ -797,11 +792,16 @@ const commands = {
   list(db, a) {
     const reqs = db.prepare(`SELECT * FROM requests ${a.all ? '' : `WHERE ${OPEN}`} ORDER BY created_at`).all()
     const lanes = Object.fromEntries(db.prepare('SELECT * FROM lanes').all().map(l => [l.lane, l]))
+    // The last end-of-turn question of each lane that was answered or closed, wherever that happened.
+    // An open one asked before it is aside: the person has gone past it.
+    const past = Object.fromEntries(db.prepare(`SELECT origin_lane, MAX(created_at) AS at FROM requests WHERE source = 'turn-end'
+      AND (state IN ('resolved','withdrawn') OR (response IS NOT NULL AND response != 'defer')) GROUP BY origin_lane`).all().map(p => [p.origin_lane, p.at]))
     return {
       ok: true,
       now: now(),
       requests: reqs.map(r => ({
         ...r,
+        aside: r.source === 'turn-end' && (past[r.origin_lane] ?? '') > r.created_at,
         options: r.options ? JSON.parse(r.options) : null,
         attrs: r.attrs ? JSON.parse(r.attrs) : null,
         brief: r.brief ? JSON.parse(r.brief) : null,
