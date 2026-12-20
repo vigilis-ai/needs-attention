@@ -824,7 +824,10 @@ const commands = {
     // The last end-of-turn question each lane holds that was answered or closed, wherever that
     // happened. An open one a lane holds, asked before it, is aside: the person has gone past it.
     // By the lanes that hold a card, not the one that raised it, so a card a copy joined (S14) counts.
-    const past = Object.fromEntries(db.prepare(`SELECT l.lane, MAX(r.created_at) AS at FROM requests r JOIN request_lanes l ON l.request_id = r.id
+    // list opens the store read-only, so a queue from before cards had a source is never migrated
+    // here: it has no end-of-turn cards to set aside.
+    const hasSource = db.prepare('PRAGMA table_info(requests)').all().some(c => c.name === 'source')
+    const past = !hasSource ? {} : Object.fromEntries(db.prepare(`SELECT l.lane, MAX(r.created_at) AS at FROM requests r JOIN request_lanes l ON l.request_id = r.id
       WHERE r.source = 'turn-end' AND (r.state IN ('resolved','withdrawn') OR (r.response IS NOT NULL AND r.response != 'defer')) GROUP BY l.lane`).all().map(p => [p.lane, p.at]))
     const holders = {}
     for (const l of db.prepare("SELECT request_id, lane FROM request_lanes WHERE outcome = 'open'").all()) (holders[l.request_id] ??= []).push(l.lane)

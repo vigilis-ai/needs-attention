@@ -169,3 +169,14 @@ test('a card a copy joined is aside once the copy answers a later question of it
   aq('answered-here', { lane: copy, ids: [mine] })
   assert.equal(card(old).aside, true)
 })
+
+test('list reads a queue from before cards had a source, which it opens read-only and never migrates', async () => {
+  const id = pub().id
+  const { DatabaseSync } = await import('node:sqlite')
+  const d = new DatabaseSync(db)
+  d.exec('ALTER TABLE requests DROP COLUMN source')
+  d.close()
+  const r = aq('list', { all: true })
+  assert.equal(r.ok, true)
+  assert.equal(r.requests.find(x => x.id === id).aside, false)
+})

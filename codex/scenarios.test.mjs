@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -34,8 +34,10 @@ for (const s of scenarios.filter(s => !s.not?.codex)) test(`${s.id} ${s.name}`, 
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('the document and the samples name the same scenarios', () => {
-  const doc = readFileSync(join(HERE, '..', 'docs', 'scenarios.md'), 'utf8')
+// A copy of the plugin that keeps the document elsewhere checks it there.
+const DOC = join(HERE, '..', 'docs', 'scenarios.md')
+test('the document and the samples name the same scenarios', { skip: !existsSync(DOC) && 'docs/scenarios.md is not in this copy' }, () => {
+  const doc = readFileSync(DOC, 'utf8')
   const rows = [...doc.matchAll(/^\| (S\d+) \|.*\| ([^|]+) \|$/gm)].map(m => ({ id: m[1], status: m[2].trim() }))
   const played = new Set(scenarios.map(s => s.id))
   assert.deepEqual(rows.filter(r => r.status !== 'No test yet').map(r => r.id), rows.map(r => r.id).filter(id => played.has(id)))
