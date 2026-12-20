@@ -56,6 +56,27 @@ Items outnumber decisions, so a card each would bury the decisions. They would g
 
 An item that blocks work, or carries a date or a risk to customers, becomes a decision card straight away.
 
+**Tracing.** An item is traced through the same three places as a card, so a team can see what never got resolved and how long the rest took:
+
+| Place | For a card today | For an item, a wrap-up card and a digest |
+|---|---|---|
+| `world/` | Names the kinds of work a card links to | The same links, read the same way. An item takes its session's links when it names none. A digest carries the links of every item in it, and a filed item links to what it was filed as |
+| `sinks/` | One record per card, sent again as it changes | One record per item, under its own id, sent again as it changes. A wrap-up or digest is a card with its own record; each item names the last one that raised it, so nothing is counted twice |
+| `edges/` | Carries cards to a broker, and answers back | Carries the wrap-up and digest cards, so they can be answered from anywhere. Single items stay on the machine, as counts |
+
+An item's record holds labels, ids and times, never its words:
+
+- **Times:** raised, first shown to the person, settled.
+- **How it ended:** done, answered, filed, moved or dropped; or still open.
+- **Who settled it:** the agent or the person, and where (session, wrap-up, digest).
+- **How it traveled:** how many turns it was carried, and how often it was raised again.
+
+That answers: what is still open and for how long, by repo, domain or linked work; how long items take to be seen, and then settled; how many the agent cleared without a person; how many only the digest caught, which measures what the earlier steps miss.
+
+Cards need two additions for the same questions. A replaced card is recorded as withdrawn, the same as one nobody needed, so the record should say which. One set aside should say so while it waits.
+
+A sink or broker that does not know items must keep working: items are sent only to one that declares it takes them.
+
 ## Hosts
 
 | | Claude Code | Codex |
