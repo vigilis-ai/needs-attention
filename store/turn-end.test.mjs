@@ -158,3 +158,14 @@ test('a conversation copied under a new session id joins the open cards of the o
   assert.deepEqual(aq('answered-here', { lane: copy, ids: [open] }).closed, [open])
   assert.equal(card(open).state, 'resolved')
 })
+
+test('a card a copy joined is aside once the copy answers a later question of its own', () => {
+  const lane = aq('identify', { session: 's', cwd: '/w' }).lane
+  const old = aq('publish', { lane, session: 's', cwd: '/w', ...TURN_END, title: 'Delete the old branches?' }).id
+  const copy = aq('identify', { session: 's2', cwd: '/w' }).lane
+  aq('carry', { lane: copy, session: 's2', cwd: '/w', from_lane: lane, from_session: 's' })
+  assert.equal(card(old).aside, false)
+  const mine = aq('publish', { lane: copy, session: 's2', cwd: '/w', ...TURN_END, title: 'Export as CSV?' }).id
+  aq('answered-here', { lane: copy, ids: [mine] })
+  assert.equal(card(old).aside, true)
+})

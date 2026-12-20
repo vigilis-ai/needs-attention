@@ -821,16 +821,19 @@ const commands = {
   list(db, a) {
     const reqs = db.prepare(`SELECT * FROM requests ${a.all ? '' : `WHERE ${OPEN}`} ORDER BY created_at`).all()
     const lanes = Object.fromEntries(db.prepare('SELECT * FROM lanes').all().map(l => [l.lane, l]))
-    // The last end-of-turn question of each lane that was answered or closed, wherever that happened.
-    // An open one asked before it is aside: the person has gone past it.
-    const past = Object.fromEntries(db.prepare(`SELECT origin_lane, MAX(created_at) AS at FROM requests WHERE source = 'turn-end'
-      AND (state IN ('resolved','withdrawn') OR (response IS NOT NULL AND response != 'defer')) GROUP BY origin_lane`).all().map(p => [p.origin_lane, p.at]))
+    // The last end-of-turn question each lane holds that was answered or closed, wherever that
+    // happened. An open one a lane holds, asked before it, is aside: the person has gone past it.
+    // By the lanes that hold a card, not the one that raised it, so a card a copy joined (S14) counts.
+    const past = Object.fromEntries(db.prepare(`SELECT l.lane, MAX(r.created_at) AS at FROM requests r JOIN request_lanes l ON l.request_id = r.id
+      WHERE r.source = 'turn-end' AND (r.state IN ('resolved','withdrawn') OR (r.response IS NOT NULL AND r.response != 'defer')) GROUP BY l.lane`).all().map(p => [p.lane, p.at]))
+    const holders = {}
+    for (const l of db.prepare("SELECT request_id, lane FROM request_lanes WHERE outcome = 'open'").all()) (holders[l.request_id] ??= []).push(l.lane)
     return {
       ok: true,
       now: now(),
       requests: reqs.map(r => ({
         ...r,
-        aside: r.source === 'turn-end' && (past[r.origin_lane] ?? '') > r.created_at,
+        aside: r.source === 'turn-end' && [r.origin_lane, ...(holders[r.id] ?? [])].some(l => (past[l] ?? '') > r.created_at),
         options: r.options ? JSON.parse(r.options) : null,
         attrs: r.attrs ? JSON.parse(r.attrs) : null,
         brief: r.brief ? JSON.parse(r.brief) : null,
