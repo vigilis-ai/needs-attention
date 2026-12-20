@@ -711,12 +711,41 @@ const commands = {
 
   // The person typed into the session itself: the turn-end cards still open
   // for this lane were answered there. Closed with the time, never the text.
+  // A conversation copied under a new session id (sent to the background, branched, resumed as a
+  // fork) joins the open cards of the session it came from, so both show them and an answer in
+  // either closes them (docs/scenarios.md, S14). The copy names where it came from in a value kept
+  // with the conversation, which the transcript holds: it is checked against the store's own record
+  // of that session, in the same folder, and only open cards are joined.
+  carry(db, a) {
+    return tx(db, () => {
+      const owned = ownershipProblem(db, a.lane, a.token)
+      if (owned) return { ok: false, error: owned }
+      if (!a.from_lane || !a.from_session || a.from_lane === a.lane || a.from_session === a.session) return { ok: true, carried: [] }
+      const from = db.prepare('SELECT * FROM session_lanes WHERE session = ?').get(a.from_session)
+      if (!from || from.lane !== a.from_lane || from.cwd !== (a.cwd ?? '')) return { ok: false, error: 'not a session of this folder' }
+      const t = now()
+      const rows = db.prepare(`SELECT r.*, l.task_ref, l.blocked AS lane_blocked, l.continues AS lane_continues, l.verify_command AS lane_check, l.links AS lane_links
+        FROM requests r JOIN request_lanes l ON l.request_id = r.id AND l.lane = ?
+        WHERE r.${OPEN} AND l.outcome = 'open' AND r.kind != 'approval'
+          AND NOT EXISTS (SELECT 1 FROM request_lanes m WHERE m.request_id = r.id AND m.lane = ?)`).all(a.from_lane, a.lane)
+      for (const r of rows) {
+        const answered = r.response !== null && r.response !== 'defer'
+        db.prepare(`INSERT INTO request_lanes (request_id, lane, task_ref, session, cwd, joined_at, delivery, delivery_rev, blocked, continues, verify_command, links)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(r.id, a.lane, r.task_ref, a.session ?? null, a.cwd ?? null, t,
+          answered ? 'pending' : 'none', answered ? r.rev : null, r.lane_blocked, r.lane_continues, r.lane_check, r.lane_links)
+        event(db, r.id, a.lane, 'carried', { from: a.from_lane })
+      }
+      return { ok: true, carried: rows.map(r => r.id) }
+    })
+  },
+
   'answered-here'(db, a) {
     return tx(db, () => {
       const owned = ownershipProblem(db, a.lane, a.token)
       if (owned) return { ok: false, error: owned }
-      const open = db.prepare(`SELECT * FROM requests WHERE origin_lane = ? AND source = 'turn-end' AND ${OPEN}
-                               AND (response IS NULL OR response = 'defer')`).all(a.lane)
+      // The lane's own end-of-turn cards, and those it carried from the session it was copied from.
+      const open = db.prepare(`SELECT * FROM requests WHERE source = 'turn-end' AND ${OPEN} AND (response IS NULL OR response = 'defer')
+        AND id IN (SELECT request_id FROM request_lanes WHERE lane = ? AND outcome = 'open')`).all(a.lane)
       // ids: the cards the reply settled (hooks/detect.ts settledBy); the lane's others stay open.
       // Without ids, every open one closes.
       const rows = Array.isArray(a.ids) ? open.filter(r => a.ids.includes(r.id)) : open
@@ -792,16 +821,19 @@ const commands = {
   list(db, a) {
     const reqs = db.prepare(`SELECT * FROM requests ${a.all ? '' : `WHERE ${OPEN}`} ORDER BY created_at`).all()
     const lanes = Object.fromEntries(db.prepare('SELECT * FROM lanes').all().map(l => [l.lane, l]))
-    // The last end-of-turn question of each lane that was answered or closed, wherever that happened.
-    // An open one asked before it is aside: the person has gone past it.
-    const past = Object.fromEntries(db.prepare(`SELECT origin_lane, MAX(created_at) AS at FROM requests WHERE source = 'turn-end'
-      AND (state IN ('resolved','withdrawn') OR (response IS NOT NULL AND response != 'defer')) GROUP BY origin_lane`).all().map(p => [p.origin_lane, p.at]))
+    // The last end-of-turn question each lane holds that was answered or closed, wherever that
+    // happened. An open one a lane holds, asked before it, is aside: the person has gone past it.
+    // By the lanes that hold a card, not the one that raised it, so a card a copy joined (S14) counts.
+    const past = Object.fromEntries(db.prepare(`SELECT l.lane, MAX(r.created_at) AS at FROM requests r JOIN request_lanes l ON l.request_id = r.id
+      WHERE r.source = 'turn-end' AND (r.state IN ('resolved','withdrawn') OR (r.response IS NOT NULL AND r.response != 'defer')) GROUP BY l.lane`).all().map(p => [p.lane, p.at]))
+    const holders = {}
+    for (const l of db.prepare("SELECT request_id, lane FROM request_lanes WHERE outcome = 'open'").all()) (holders[l.request_id] ??= []).push(l.lane)
     return {
       ok: true,
       now: now(),
       requests: reqs.map(r => ({
         ...r,
-        aside: r.source === 'turn-end' && (past[r.origin_lane] ?? '') > r.created_at,
+        aside: r.source === 'turn-end' && [r.origin_lane, ...(holders[r.id] ?? [])].some(l => (past[l] ?? '') > r.created_at),
         options: r.options ? JSON.parse(r.options) : null,
         attrs: r.attrs ? JSON.parse(r.attrs) : null,
         brief: r.brief ? JSON.parse(r.brief) : null,

@@ -128,7 +128,7 @@ export async function handle(event, input, env = process.env) {
 }
 
 const openTurnEndCards = l => (l.sync.requests ?? []).filter(r =>
-  r.source === 'turn-end' && r.origin_lane === l.lane && (!r.response || r.response === 'defer') && !CLOSED.includes(r.state))
+  r.source === 'turn-end' && (r.lanes ?? []).some(x => x.lane === l.lane && x.outcome === 'open') && (!r.response || r.response === 'defer') && !CLOSED.includes(r.state))
 
 // A turn that ended on a question, unless the agent published a card itself this turn.
 async function turnEndCard(l, input, text) {

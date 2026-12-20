@@ -139,3 +139,33 @@ test('a missed example is kept with its label; an unlabelled ending is not a cor
   assert.deepEqual(aq('corpus-candidates').candidates.map(c => [c.id, c.label]), [[b, 'card']])
   assert.match(aq('ending', { id: b, text: 'x', label: 'maybe' }).error, /label must be/)
 })
+
+test('a conversation copied under a new session id joins the open cards of the one it came from (S14)', () => {
+  aq('identify', { session: 's', cwd: '/w' })
+  const lane = aq('identify', { session: 's', cwd: '/w' }).lane
+  const open = aq('publish', { lane, session: 's', cwd: '/w', ...TURN_END, title: 'Delete the old branches?' }).id
+  const done = aq('publish', { lane, session: 's', cwd: '/w', ...TURN_END, title: 'Export as CSV?' }).id
+  aq('answered-here', { lane, ids: [done] })
+  const copy = aq('identify', { session: 's2', cwd: '/w' }).lane
+  assert.notEqual(copy, lane)
+  // Only from a session the store knows, in the same folder.
+  assert.equal(aq('carry', { lane: copy, session: 's2', cwd: '/elsewhere', from_lane: lane, from_session: 's' }).ok, false)
+  assert.equal(aq('carry', { lane: copy, session: 's2', cwd: '/w', from_lane: 'other', from_session: 's' }).ok, false)
+  assert.deepEqual(aq('carry', { lane: copy, session: 's2', cwd: '/w', from_lane: lane, from_session: 's' }).carried, [open])
+  assert.deepEqual(aq('carry', { lane: copy, session: 's2', cwd: '/w', from_lane: lane, from_session: 's' }).carried, [])
+  assert.deepEqual(card(open).lanes.map(l => l.lane).sort(), [copy, lane].sort())
+  // Answered in the copy, it closes for both.
+  assert.deepEqual(aq('answered-here', { lane: copy, ids: [open] }).closed, [open])
+  assert.equal(card(open).state, 'resolved')
+})
+
+test('a card a copy joined is aside once the copy answers a later question of its own', () => {
+  const lane = aq('identify', { session: 's', cwd: '/w' }).lane
+  const old = aq('publish', { lane, session: 's', cwd: '/w', ...TURN_END, title: 'Delete the old branches?' }).id
+  const copy = aq('identify', { session: 's2', cwd: '/w' }).lane
+  aq('carry', { lane: copy, session: 's2', cwd: '/w', from_lane: lane, from_session: 's' })
+  assert.equal(card(old).aside, false)
+  const mine = aq('publish', { lane: copy, session: 's2', cwd: '/w', ...TURN_END, title: 'Export as CSV?' }).id
+  aq('answered-here', { lane: copy, ids: [mine] })
+  assert.equal(card(old).aside, true)
+})

@@ -64,6 +64,10 @@ const ownerToken = atom({ plugin: 'needs-attention', key: 'ownerToken' } as cons
 // on one conversation, the newer holds the lane.
 const processStarted = atom({ plugin: 'needs-attention', key: 'processStarted' } as const, null)
 const laneIdentity = atom({ plugin: 'needs-attention', key: 'laneIdentity' } as const, null)
+// This conversation's lane and session, kept with the conversation (lasts: transcript): a copy of it
+// under a new session id finds the session it came from here (S14).
+const keptLane = atom({ plugin: 'needs-attention', key: 'keptLane' } as const, null)
+let carryFrom: { lane: string; session: string } | null = null
 // Session-local display state. Never sent to the queue or used for delivery.
 const paneView = atom({ plugin: 'needs-attention', key: 'paneView' } as const, null)
 // In All lanes, the one repo shown (null: every repo). Session-local like the view.
@@ -162,8 +166,28 @@ let lastRequests: NkRequest[] = []
 let unlisted = ''
 
 const openTurnEndCards = () =>
-  lastRequests.filter(r => r.source === 'turn-end' && r.origin_lane === lane && (!r.response || r.response === 'defer') &&
+  lastRequests.filter(r => r.source === 'turn-end' && r.lanes.some(l => l.lane === lane && l.outcome === 'open') && (!r.response || r.response === 'defer') &&
     !['resolved', 'superseded', 'withdrawn'].includes(r.state))
+
+// A copy of a conversation (S14) joins the open cards of the session it came from: at setup, and
+// again at each sync and prompt until the store has answered. Refused for good only when the store
+// does not know that session in this folder.
+async function carryOver($: any) {
+  const from = carryFrom
+  if (!from || !lane || !token) return
+  const sessionId = String(await $.session.id())
+  const c = await aq($, 'carry', { lane, token, session: sessionId, cwd, from_lane: from.lane, from_session: from.session }).catch(() => ({ ok: false, error: 'store failed' }))
+  const joined: string[] = Array.isArray(c.carried) ? c.carried : []
+  if (!c.ok && c.error !== 'not a session of this folder') { diag.note('carry', `not carried yet: ${c.error}`); return }
+  carryFrom = null
+  await update($, keptLane, () => ({ lane, session: sessionId }), { lasts: 'transcript' }).catch(() => {})
+  diag.note('carry', c.ok ? `joined ${joined.length} open card(s) of ${from.lane}, the session this conversation was copied from` : `not carried: ${c.error}`)
+  if (c.ok && joined.length) {
+    needsBrief = true
+    const fresh = await aq($, 'list', {})
+    if (Array.isArray(fresh.requests)) lastRequests = fresh.requests
+  }
+}
 
 async function postTurnEndCard($: any, text: string) {
   if (paused) return
@@ -709,6 +733,7 @@ async function poll($: any) {
     watch = s.watch
     lastRequests = s.requests ?? []
     if (lastRequests.some(r => r.id === unlisted)) unlisted = ''
+    if (isOwner && carryFrom) await carryOver($)
     if (isOwner && typeof s.paused === 'boolean' && s.paused !== paused) {
       paused = s.paused
       $.ui.status(paused ? PAUSED_STATUS : undefined)
@@ -1170,7 +1195,14 @@ async function wake($: any) {
       lane = identity.lane
     }
     await update($, laneIdentity, () => lane)
-    diag.setContext({ lane, session: String(await $.session.id()) })
+    const sessionId = String(await $.session.id())
+    const kept = await read($, keptLane)
+    carryFrom = kept && typeof kept.lane === 'string' && typeof kept.session === 'string' && kept.session !== sessionId && kept.lane !== lane
+      ? { lane: kept.lane, session: kept.session } : null
+    // Until the copy has joined, the kept value still names where it came from, so a reload or a
+    // restart before then tries again.
+    if (!carryFrom) await update($, keptLane, () => ({ lane, session: sessionId }), { lasts: 'transcript' }).catch(() => {})
+    diag.setContext({ lane, session: sessionId })
     diag.note('start', `session start in ${cwd}`)
     isPaneLane = (await $.env.get('AQ_PANE')) === '1'
     if ((await read($, paneView)) === null) {
@@ -1184,6 +1216,8 @@ async function wake($: any) {
     if (!held) await update($, ownerToken, () => token)
     started = (await read($, processStarted)) ?? Number(await $.clock.now())
     await update($, processStarted, () => started)
+    // Before the first prompt is let through, so a reply and the start-of-session brief see the cards.
+    await carryOver($).catch(() => {})
     trace.startupStep('session state read')
     const tRegister = trace.tick()
     await $.tool.register({
@@ -1728,6 +1762,7 @@ export const register: Register = on => {
     // Typed into the session: an answer closes the question it answers; a question back leaves it
     // open, and so do the older ones the person has not answered (docs/scenarios.md S1, S2, S7).
     let left = ''
+    if (carryFrom) await carryOver($)
     if (e.origin.kind === 'composer' && !DELIVERY_TAG.test(e.text)) {
       // The last sync may predate the card the turn just ended on: read the queue as it is now.
       if (unlisted || openTurnEndCards().length) {
