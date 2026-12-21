@@ -76,7 +76,7 @@ test('the session ends: one wrap-up card lists its items with the proposals; acc
   live('web')
   const [a, b, c] = aq('items-raise', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w',
     raise: [{ text: 'Update the toolkit', proposal: 'do' }, { text: 'Rename the helper', proposal: 'drop' }, 'File the resume gap'] }).raised
-  const { id } = aq('wrapup', { lane: 'web', token: 't-web' })
+  const { id } = aq('wrapup', { lane: 'web', token: 't-web', ended: true })
   const r = card(id)
   assert.equal(r.source, 'wrap-up')
   assert.equal(r.title, '3 open items left in web')
@@ -84,9 +84,9 @@ test('the session ends: one wrap-up card lists its items with the proposals; acc
   assert.match(r.ask, new RegExp(`${a}: Update the toolkit \\(proposed: do it now\\)`))
   assert.match(r.ask, new RegExp(`${c}: File the resume gap \\(no proposal\\)`))
   assert.equal(aq('wrapup', { lane: 'web', token: 't-web' }).id, null, 'nothing new since: no second card')
-  await gone('web')
+  // Answered seconds after the session ended: it let go of its lane, so the card closes now.
   aq('respond', { id, rev: r.rev, response: 'reply', text: 'Accept the proposals' })
-  assert.deepEqual([item(a), item(b), item(c)].map(i => [i.state, i.accepted]), [['open', 1], ['dropped', 0], ['open', 1]])
+  assert.deepEqual([item(a), item(b), item(c)].map(i => [i.state, i.accepted]), [['open', 1], ['dropped', 0], ['open', 0]], 'no proposal: nothing to accept')
   assert.equal(item(b).settled_by, 'person')
   assert.equal(card(id).state, 'resolved', 'the ended session cannot take the answer: the card closes')
 })
@@ -103,7 +103,22 @@ test('a reply settles items one by one; agreed items of an ended session go to t
   const next = aq('items', { lane: 'next', cwd: '/w' }).items
   assert.deepEqual(next.map(i => i.id), [a], 'the agreed item, for the next session here')
   assert.deepEqual(aq('items', { lane: 'next', cwd: '/elsewhere' }).items, [])
+  assert.equal(live('next').items, 1, 'counted in the next session\'s status')
+  aq('items-raise', { lane: 'next', token: 't-next', session: 's-next', cwd: '/w', again: [{ id: a, proposal: 'file' }] })
+  assert.equal(item(a).reraised, 1, 'named again by the next session: counted, not added')
+  assert.equal(aq('items-raise', { lane: 'other', token: 't-other', cwd: '/elsewhere', again: [a] }).ok, true)
+  assert.equal(item(a).reraised, 1, 'not from another folder')
   assert.equal(aq('item-settle', { id: a, lane: 'next', token: 't-next', state: 'done' }).ok, true)
+})
+
+test('a conversation continued under a new session takes its open items with it', () => {
+  live('web')
+  const [a] = raise(['Update the toolkit']).raised
+  live('copy')
+  const r = aq('carry', { lane: 'copy', token: 't-copy', session: 's-copy', cwd: '/w', from_lane: 'web', from_session: 's-web' })
+  assert.equal(r.items_moved, 1)
+  assert.deepEqual(aq('items', { lane: 'copy' }).items.map(i => i.id), [a])
+  assert.deepEqual(aq('items', { lane: 'web' }).items, [])
 })
 
 test('a live session answering its wrap-up gets the answer; the card closes when it arrives', () => {

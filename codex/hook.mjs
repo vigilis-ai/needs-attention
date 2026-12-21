@@ -72,7 +72,7 @@ async function exitCodeWithin(transcript, callId, ms) {
 
 // --- events ---------------------------------------------------------------------------
 export async function handle(event, input, env = process.env) {
-  const l = claim({ thread: String(input.session_id ?? ''), cwd: String(input.cwd ?? ''), env })
+  const l = claim({ thread: String(input.session_id ?? ''), cwd: String(input.cwd ?? ''), busy: event === 'prompt' || event === 'post-tool', env })
   if (!l.ok || l.off) return null
   const s = l.sync
   const paused = !!s.paused
@@ -123,20 +123,22 @@ export async function handle(event, input, env = process.env) {
   }
 
   if (event === 'stop') {
-    if (paused) return null
-    const answers = deliver(l, s.pending ?? [], [], { via: 'codex-stop' })
-    if (answers.length) return { decision: 'block', reason: answersText(answers) }
     const text = String(input.last_assistant_message ?? '')
     const { openLineOf, withoutOpenLine, itemsOfTurn } = await import('../hooks/detect.ts')
-    // The open items line is not part of the question the turn ended on.
-    const ending = itemsOn(s) ? withoutOpenLine(text) : text
-    if (ending && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true) await turnEndCard(l, input, ending)
+    // The turn's items are kept first, even when the turn goes on to take an answer or the lane is
+    // paused (a pause keeps cards local; items never leave the machine).
     const texts = itemsOn(s) ? openLineOf(text) : []
     if (texts.length) {
-      const open = run('items', { lane: l.lane })
+      const open = run('items', { lane: l.lane, cwd: l.cwd })
       const res = run('items-raise', { lane: l.lane, token: l.token, session: l.session, cwd: l.cwd, ...itemsOfTurn(open.ok ? open.items : [], texts) })
       if (!res.ok) note(`open items not recorded: ${res.error}`)
     }
+    if (paused) return null
+    const answers = deliver(l, s.pending ?? [], [], { via: 'codex-stop' })
+    if (answers.length) return { decision: 'block', reason: answersText(answers) }
+    // The open items line is not part of the question the turn ended on.
+    const ending = itemsOn(s) ? withoutOpenLine(text) : text
+    if (ending && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true) await turnEndCard(l, input, ending)
     return null
   }
   return null

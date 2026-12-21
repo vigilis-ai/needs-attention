@@ -510,7 +510,8 @@ function settleWrapup(db, r, text, via) {
   }
   const agree = (i, proposal) => db.prepare('UPDATE items SET accepted = 1, proposal = COALESCE(?, proposal) WHERE id = ?').run(proposal ?? null, i.id)
   if (text && /^\s*accept/i.test(text)) {
-    for (const i of items) i.proposal === 'drop' ? settle(i, 'dropped') : agree(i)
+    // An item with no proposal has nothing to accept: it stays as it was.
+    for (const i of items) if (i.proposal === 'drop') settle(i, 'dropped'); else if (i.proposal) agree(i)
   } else if (text && !/^\s*keep/i.test(text)) {
     let verb = null
     for (const w of text.toLowerCase().split(/[\s,;:.]+/)) {
@@ -841,7 +842,11 @@ const commands = {
           answered ? 'pending' : 'none', answered ? r.rev : null, r.lane_blocked, r.lane_continues, r.lane_check, r.lane_links)
         event(db, r.id, a.lane, 'carried', { from: a.from_lane })
       }
-      return { ok: true, carried: rows.map(r => r.id) }
+      // Its open items move with it: an item has one session, and the copy is where the work goes on.
+      const moved = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items'").get()
+        ? db.prepare("UPDATE items SET lane = ?, session = ? WHERE lane = ? AND state = 'open'").run(a.lane, a.session ?? null, a.from_lane).changes : 0
+      if (moved) event(db, null, a.lane, 'items_moved', { from: a.from_lane, items: moved })
+      return { ok: true, carried: rows.map(r => r.id), ...(moved ? { items_moved: moved } : {}) }
     })
   },
 
@@ -870,8 +875,9 @@ const commands = {
       }
       for (const x of Array.isArray(a.again) ? a.again : []) {
         const id = String(x?.id ?? x)
-        const r = db.prepare("UPDATE items SET reraised = reraised + 1, touched_at = ?, proposal = COALESCE(?, proposal) WHERE id = ? AND lane = ? AND state = 'open'")
-          .run(t, proposalOf(x?.proposal), id, a.lane)
+        // Its own item, or one agreed in this folder that it took over from an ended session.
+        const r = db.prepare(`UPDATE items SET reraised = reraised + 1, touched_at = ?, proposal = COALESCE(?, proposal) WHERE id = ? AND state = 'open'
+          AND (lane = ? OR (accepted = 1 AND cwd = ? AND lane != ?))`).run(t, proposalOf(x?.proposal), id, a.lane, a.cwd ?? '', a.lane)
         if (r.changes) event(db, null, a.lane, 'item_reraised', { item: id })
       }
       return { ok: true, raised }
@@ -929,6 +935,9 @@ const commands = {
       const owned = ownershipProblem(db, a.lane, a.token)
       if (owned) return { ok: false, error: owned }
       const id = wrapupCard(db, [a.lane])
+      // The session is ending: it lets go of its lane now, so an answer given in the next seconds is
+      // not left waiting for a session that will never take it. A resume takes the lane back.
+      if (a.ended) db.prepare('UPDATE lanes SET owner_token = NULL WHERE lane = ? AND owner_token = ?').run(a.lane, a.token ?? '')
       return { ok: true, id: id ?? null }
     })
   },
@@ -1083,7 +1092,7 @@ const commands = {
     const list = { ...commands.list(db, {}), overlay: loadOverlay(), install: queueInstallId(db), paused: isPaused(db, a.lane) }
     if (!own.owner) return { ok: true, ...own, pending: [], watch: [], ...list }
     const watch = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND ${WATCHABLE}`).all(a.lane).map(r => ({ id: r.id, verify_command: r.verify_command }))
-    const items = commands.items(db, { lane: a.lane }).items.length
+    const items = commands.items(db, { lane: a.lane, cwd: a.cwd }).items.length
     // Read first: the write lock only when some session's items have gone quiet.
     if (list.overlay?.profile?.open_items === true && quietLanes(db).length) tx(db, () => sweepWrapups(db))
     return { ok: true, ...own, pending: commands.pending(db, a).deliveries, watch, items, ...list }

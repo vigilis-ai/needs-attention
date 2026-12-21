@@ -69,7 +69,7 @@ test('each item carries the proposal written after it; the session ending sends 
   await $.session.end({ reason: 'clear' })
   expect(w.calls.some(c => c.cmd === 'wrapup')).toBe(false)
   await $.session.end({ reason: 'exit' })
-  expect(w.calls.find(c => c.cmd === 'wrapup')?.args).toMatchObject({ lane: 'web' })
+  expect(w.calls.find(c => c.cmd === 'wrapup')?.args).toMatchObject({ lane: 'web', ended: true })
 })
 
 test('without open_items the session ending raises no wrap-up', async ($, on) => {

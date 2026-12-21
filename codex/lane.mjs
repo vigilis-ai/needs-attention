@@ -14,7 +14,8 @@ export const tokenOf = thread => `codex-${createHash('sha256').update(`needs-att
 // checks to watch, the queue, the profile). `cwd` is the thread's folder ('' when Codex gave none).
 // { ok: false, error } when the agent should be told; { ok: true, off: reason } when only_in
 // leaves the mod off in this folder.
-export function claim({ thread, cwd, started = Date.now(), env = process.env }) {
+// busy: a turn is running (from the person's message to the turn's end), so its items are not quiet.
+export function claim({ thread, cwd, started = Date.now(), busy = false, env = process.env }) {
   if (!thread) return { ok: false, error: 'Codex did not say which thread is calling; Needs Attention cannot tell your lane apart. Tell the user directly.' }
   const folder = cwd || 'codex'
   if (cwd) {
@@ -22,7 +23,7 @@ export function claim({ thread, cwd, started = Date.now(), env = process.env }) 
     if (scope.ok && scope.active === false) return { ok: true, off: scope.reason ?? `off in ${cwd}` }
   }
   const token = tokenOf(thread)
-  const base = { token, started, session: thread, cwd: folder, busy: false }
+  const base = { token, started, session: thread, cwd: folder, busy }
   // AQ_LANE names a lane while no other thread holds it; a later thread gets a lane of its own.
   if (env.AQ_LANE) {
     const s = run('sync', { ...base, lane: env.AQ_LANE })
@@ -36,7 +37,7 @@ export function claim({ thread, cwd, started = Date.now(), env = process.env }) 
   return { ok: true, lane: id.lane, ...base, sync: s }
 }
 
-export const resync = l => run('sync', { lane: l.lane, token: l.token, started: l.started, session: l.session, cwd: l.cwd, busy: false })
+export const resync = l => run('sync', { lane: l.lane, token: l.token, started: l.started, session: l.session, cwd: l.cwd, busy: !!l.busy })
 
 // The answers waiting for the lane, handed over and marked delivered. One the store refuses stays
 // pending, except, when the call changed the queue (`changed`), one listed in `before` (waiting when

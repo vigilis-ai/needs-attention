@@ -203,7 +203,7 @@ async function postTurnEndCard($: any, text: string) {
 async function recordItems($: any, text: string) {
   const texts = openLineOf(text)
   if (!texts.length) return
-  const open = await aq($, 'items', { lane })
+  const open = await aq($, 'items', { lane, cwd })
   const { raise, again } = itemsOfTurn(open.ok ? open.items : [], texts)
   const res = await aq($, 'items-raise', { lane, token, session: await $.session.id(), cwd, raise, again })
   if (!res.ok) diag.note('items', `not recorded: ${res.error}`)
@@ -1714,7 +1714,7 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     if (dormant) return next(e)
     // The session ends: its open items go to the person on a wrap-up card now, not after the quiet half hour.
-    if (e.reason !== 'clear' && itemsOn && isOwner && lane) await aq($, 'wrapup', { lane, token }).catch(() => {})
+    if (e.reason !== 'clear' && itemsOn && isOwner && lane) await aq($, 'wrapup', { lane, token, ended: true }).catch(() => {})
     if (e.reason === 'clear') {
       // The fresh context has not seen earlier responses: redeliver the ones not yet closed.
       needsBrief = true

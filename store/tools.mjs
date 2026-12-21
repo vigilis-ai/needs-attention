@@ -72,7 +72,7 @@ export const ITEM_TOOL_DESCRIPTION =
 // The open items given back to the agent with the person's message.
 export const itemsText = (items, lane) => items.length
   ? `Needs Attention: open items in this session (settle any you finished with attention_item; only the user drops one):\n${items.map(i =>
-    `- ${i.id}: ${i.text}${i.accepted ? ` (the user agreed: ${i.proposal === 'file' ? 'file it' : 'do it'}${lane && i.lane !== lane ? `; left by an earlier session in this folder` : ''})` : ''}`).join('\n')}`
+    `- ${i.id}: ${i.text}${i.accepted ? ` (the user agreed: ${i.proposal === 'file' ? 'file it' : 'do it next'}${lane && i.lane !== lane ? `; left by an earlier session in this folder` : ''})` : ''}`).join('\n')}`
   : ''
 
 // A failed command whose output looks like an expired or missing credential.

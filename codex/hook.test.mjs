@@ -211,6 +211,20 @@ test('with open_items, a turn\'s Open line is kept as items, given back with the
   assert.deepEqual(aq('items', { all: true }).items.map(i => i.id), [its[0].id])
 })
 
+test('Codex keeps a turn\'s items even when an answer is waiting, and marks the thread busy while a turn runs', async () => {
+  profile({ auto_cards: true, open_items: true })
+  hook('prompt', { prompt: 'go on' })
+  const { DatabaseSync } = await import('node:sqlite')
+  const busy = () => { const d = new DatabaseSync(env.AQ_DB); const r = d.prepare('SELECT busy FROM lanes').get(); d.close(); return r.busy }
+  assert.equal(busy(), 1, 'a turn is running')
+  const pub = await server()('attention_publish', DECISION)
+  answer(pub.id)
+  const out = hook('stop', { last_assistant_message: 'Half done.\n\n**Open:** Write the migration [do]', stop_hook_active: false, turn_id: 'turn-9' })
+  assert.equal(out?.decision, 'block', 'the answer goes in first')
+  assert.deepEqual(aq('items', { all: true }).items.map(i => [i.text, i.proposal]), [['Write the migration', 'do']])
+  assert.equal(busy(), 0, 'the turn ended')
+})
+
 test('the MCP server lists attention_item only when open_items is on', async () => {
   const list = () => JSON.parse(execFileSync('node', ['--no-warnings', SERVER], { env, encoding: 'utf8', input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n' })).result.tools.map(t => t.name)
   profile({ open_items: false })
