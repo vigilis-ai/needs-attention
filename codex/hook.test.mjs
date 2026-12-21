@@ -199,8 +199,9 @@ test('with open_items, a turn\'s Open line is kept as items, given back with the
   const its = aq('items', { all: true }).items
   assert.deepEqual(its.map(i => i.text), ['Update the toolkit', 'File the resume gap'])
   assert.equal(aq('list').requests.filter(r => r.source === 'turn-end').length, 0, 'an Open line is not a question')
-  hook('stop', { last_assistant_message: 'Tests pass.\n\nShould I deploy it to staging now?\n\n**Open:** update the toolkit', stop_hook_active: false, turn_id: 'turn-3' })
+  hook('stop', { last_assistant_message: 'Tests pass.\n\nShould I deploy it to staging now?\n\n**Open:** update the toolkit [file]', stop_hook_active: false, turn_id: 'turn-3' })
   assert.equal(aq('items', { all: true }).items.length, 2, 'raised again, not added')
+  assert.equal(aq('items', { all: true }).items[0].proposal, 'file', 'with the proposal written after it')
   assert.match(aq('list').requests.find(r => r.source === 'turn-end').title, /deploy it to staging/)
   const told = ctx(hook('prompt', { prompt: 'what is left?' }))
   assert.match(told, new RegExp(`${its[0].id}: Update the toolkit`))

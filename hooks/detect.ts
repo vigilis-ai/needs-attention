@@ -101,7 +101,23 @@ export function openLineOf(text: string): string[] {
 }
 // The text without that line, so the end-of-turn card reads the turn as before.
 export const withoutOpenLine = (text: string) => (text ?? '').split('\n').filter(l => !OPEN_LINE.test(l)).join('\n').trimEnd()
-// Which of a turn's items are new, and which repeat an open one (the same words naming the work).
+// An item's proposal, written after it: "update the docs [file]". do, file or drop.
+const PROPOSAL = /\s*[\[(](do(?: now)?|file|drop)[\])]\s*$/i
+export function proposalOf(item: string): { text: string; proposal?: 'do' | 'file' | 'drop' } {
+  const m = item.match(PROPOSAL)
+  return m ? { text: item.slice(0, m.index).trim(), proposal: m[1].toLowerCase().replace(/ now$/, '') as 'do' | 'file' | 'drop' } : { text: item }
+}
+// Which of a turn's items are new, and which repeat an open one (the same words naming the work),
+// each with the proposal it was written with.
+export function itemsOfTurn(open: { id: string; text: string }[], texts: string[]) {
+  const split = texts.map(proposalOf)
+  const { raise, again } = matchItems(open, split.map(x => x.text))
+  const prop = (t: string) => split.find(x => x.text.toLowerCase() === t.toLowerCase())?.proposal
+  return {
+    raise: raise.map(t => ({ text: t, proposal: prop(t) })),
+    again: again.map(id => ({ id, proposal: split.find(x => matchItems([open.find(o => o.id === id)!], [x.text]).again.length)?.proposal })),
+  }
+}
 export function matchItems(open: { id: string; text: string }[], texts: string[]): { raise: string[]; again: string[] } {
   const raise: string[] = [], again: string[] = []
   for (const t of texts) {

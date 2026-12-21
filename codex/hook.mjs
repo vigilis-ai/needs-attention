@@ -99,8 +99,8 @@ export async function handle(event, input, env = process.env) {
     // The thread's open items, back with each typed message, so the agent settles what it finished.
     let items = ''
     if (itemsOn(s) && !SLASH_COMMAND.test(typed)) {
-      const its = run('items', { lane: l.lane })
-      if (its.ok && its.items.length) { items = itemsText(its.items); run('items-carried', { lane: l.lane, token: l.token }) }
+      const its = run('items', { lane: l.lane, cwd: l.cwd })
+      if (its.ok && its.items.length) { items = itemsText(its.items, l.lane); run('items-carried', { lane: l.lane, token: l.token }) }
     }
     return context('UserPromptSubmit', [...guidance(s.overlay), leftNote(settled.left), items, answersText(deliver(l, s.pending ?? [], [], { via: 'codex-prompt' }))])
   }
@@ -127,14 +127,14 @@ export async function handle(event, input, env = process.env) {
     const answers = deliver(l, s.pending ?? [], [], { via: 'codex-stop' })
     if (answers.length) return { decision: 'block', reason: answersText(answers) }
     const text = String(input.last_assistant_message ?? '')
-    const { openLineOf, withoutOpenLine, matchItems } = await import('../hooks/detect.ts')
+    const { openLineOf, withoutOpenLine, itemsOfTurn } = await import('../hooks/detect.ts')
     // The open items line is not part of the question the turn ended on.
     const ending = itemsOn(s) ? withoutOpenLine(text) : text
     if (ending && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true) await turnEndCard(l, input, ending)
     const texts = itemsOn(s) ? openLineOf(text) : []
     if (texts.length) {
       const open = run('items', { lane: l.lane })
-      const res = run('items-raise', { lane: l.lane, token: l.token, session: l.session, cwd: l.cwd, ...matchItems(open.ok ? open.items : [], texts) })
+      const res = run('items-raise', { lane: l.lane, token: l.token, session: l.session, cwd: l.cwd, ...itemsOfTurn(open.ok ? open.items : [], texts) })
       if (!res.ok) note(`open items not recorded: ${res.error}`)
     }
     return null

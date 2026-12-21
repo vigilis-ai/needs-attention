@@ -15,6 +15,7 @@ function world(on: any, openItems: boolean) {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('prompt.submit', (_: any, e: any) => { w.told = (e.context ?? []).join('\n'); return { text: e.text } })
   on('turn.complete', () => ({ text: '' }))
+  on('session.end', () => ({ sessionId: 'sess' }))
   on('process.run', (_: any, e: any) => {
     const cmd = e.argv[3], a = JSON.parse(e.argv[4])
     calls.push({ cmd, args: a })
@@ -24,7 +25,7 @@ function world(on: any, openItems: boolean) {
     if (cmd === 'sync') data = { ok: true, owner: true, now: '2026-11-18T10:00:01Z', requests: [], pending: [], watch: [], items: open.length, overlay }
     if (cmd === 'overlay') data = overlay
     if (cmd === 'items') data = { ok: true, items: open }
-    if (cmd === 'items-raise') { for (const t of a.raise) items.push({ id: `it-${items.length}`, text: t, state: 'open' }); data = { ok: true, raised: [] } }
+    if (cmd === 'items-raise') { for (const t of a.raise) items.push({ id: `it-${items.length}`, text: t.text ?? t, proposal: t.proposal, state: 'open' }); data = { ok: true, raised: [] } }
     if (cmd === 'item-settle') { const i = items.find(x => x.id === a.id); if (i) i.state = a.state }
     return { value: { exitCode: 0, stdout: JSON.stringify(data), stderr: '' } }
   })
@@ -57,4 +58,24 @@ test('without open_items nothing is kept, given back or registered', async ($, o
   await endTurn($, 'Merged.\n\n**Open:** Update the toolkit')
   await $.prompt.submit({ text: 'what is left?', origin: { kind: 'composer' } })
   expect(w.calls.filter(c => c.cmd.startsWith('item')).map(c => c.cmd)).toEqual([])
+})
+
+test('each item carries the proposal written after it; the session ending sends its items to a wrap-up card, a /clear does not', async ($, on) => {
+  const w = world(on, true)
+  await start($, w)
+  await w.clock.advance(12000)
+  await endTurn($, 'Merged.\n\n**Open:** Update the toolkit [do]; Rename the helper (drop); File the resume gap')
+  expect(w.items.map(i => [i.text, i.proposal])).toEqual([['Update the toolkit', 'do'], ['Rename the helper', 'drop'], ['File the resume gap', undefined]])
+  await $.session.end({ reason: 'clear' })
+  expect(w.calls.some(c => c.cmd === 'wrapup')).toBe(false)
+  await $.session.end({ reason: 'exit' })
+  expect(w.calls.find(c => c.cmd === 'wrapup')?.args).toMatchObject({ lane: 'web' })
+})
+
+test('without open_items the session ending raises no wrap-up', async ($, on) => {
+  const w = world(on, false)
+  await start($, w)
+  await w.clock.advance(12000)
+  await $.session.end({ reason: 'exit' })
+  expect(w.calls.some(c => c.cmd === 'wrapup')).toBe(false)
 })

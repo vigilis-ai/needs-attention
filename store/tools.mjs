@@ -52,7 +52,9 @@ export const briefPrompt = WORLD =>
 // with attention_item. Only the person drops one.
 export const itemsPrompt =
   'Needs Attention open items: when you end a turn leaving work open that must not be lost (a next step not done yet, a follow-up, ' +
-  'something to file), finish with one line: **Open:** <item>; <item>. Name each item in a few words, as a task. Leave the line out ' +
+  'something to file), finish with one line: **Open:** <item> [do|file|drop]; <item> [do|file|drop]. Name each item in a few words, as a task, ' +
+  'and after it what you propose: [do] to do it next, [file] to put it in a tracker, [drop] if it is not worth doing. When the session goes ' +
+  'quiet or ends, the user gets your proposals on one card. Leave the line out ' +
   'when nothing is left open, and do not put a question for the user there: a question still ends the turn as a question. ' +
   'With each message from the user you get this session\'s open items back: when you finish one, or file it in a tracker, call ' +
   'attention_item (done, or filed with the id). Never drop an item yourself; the user does.'
@@ -68,8 +70,9 @@ export const ITEM_TOOL_DESCRIPTION =
   "Settle one of this session's open items (raised with an **Open:** line): done when the work is finished, filed when it is now tracked elsewhere. " +
   'Only the user drops an item; never mark one done that is not.'
 // The open items given back to the agent with the person's message.
-export const itemsText = items => items.length
-  ? `Needs Attention: open items in this session (settle any you finished with attention_item; only the user drops one):\n${items.map(i => `- ${i.id}: ${i.text}`).join('\n')}`
+export const itemsText = (items, lane) => items.length
+  ? `Needs Attention: open items in this session (settle any you finished with attention_item; only the user drops one):\n${items.map(i =>
+    `- ${i.id}: ${i.text}${i.accepted ? ` (the user agreed: ${i.proposal === 'file' ? 'file it' : 'do it'}${lane && i.lane !== lane ? `; left by an earlier session in this folder` : ''})` : ''}`).join('\n')}`
   : ''
 
 // A failed command whose output looks like an expired or missing credential.
