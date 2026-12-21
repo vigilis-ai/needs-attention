@@ -43,7 +43,9 @@ S14: a lane belongs to a session id, and the copy gets a lane of its own. The mo
 
 When a rule cannot tell, the card stays open: an extra card costs a dismissal, a lost one costs the decision.
 
-## Open items (proposed, not built)
+## Open items (dogfooding)
+
+Built, behind the profile switch `open_items` (off by default; turn it on in your own profile): getting on and off the list, the agent's turn (grooming step 1), the wrap-up card (step 2), the digest (step 3), and a count in the status line. Not built yet: tracing to sinks and brokers, and an item that becomes a card on its own; until then the agent publishes a card itself for an item that blocks work.
 
 Items outnumber decisions, so a card each would bury the decisions. They would go in a list per session, kept in the same local store.
 
@@ -54,8 +56,10 @@ Items outnumber decisions, so a card each would bury the decisions. They would g
 **Grooming.** Nobody should have to remember to look:
 
 1. **The agent, each turn.** It gets the list back with the person's message, and marks what that message or its own work settled. The agent may mark an item done or filed. Only the person drops one.
-2. **The person, when a session wraps up or goes quiet.** One card for the whole list, never one per item: "4 items left in this session", with the agent's proposal for each (do now, file, drop). One press accepts them all.
-3. **A digest across sessions.** Items whose session is gone come back as one card per repo, grouped, oldest first. Until then the pane and the status line show only a count.
+2. **The person, when a session wraps up or goes quiet.** One card for the whole list, never one per item: "4 open items left in web", with the agent's proposal for each (do now, file, drop). One press accepts them all. The agent writes its proposal after each item in the Open line (`[do]`, `[file]`, `[drop]`), so the card needs no extra turn. The card comes when the session ends, or when its items have gone 30 minutes without anything typed and it is not mid-turn. Any running session checks, so a Codex session, or one that crashed, is covered too.
+3. **A digest across sessions.** Items whose session is gone come back as one card per folder, oldest first. Until then the pane and the status line show only a count.
+
+**Answering the card.** "Accept the proposals" drops the items proposed for dropping, and marks the rest agreed. "Keep them all open" changes nothing. A reply settles items one by one: `drop it-1a2b3c, done it-4d5e6f, file it-7a8b9c`. A live session gets the answer and does the agreed items; agreed items of a session that has ended go to the next session in that folder. An item already on a card goes on a new one only once a later turn has touched it again.
 
 An item that blocks work, or carries a date or a risk to customers, becomes a decision card straight away.
 

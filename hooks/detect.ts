@@ -92,6 +92,43 @@ export function offerOf(text: string): string | null {
 
 // The one-line brief the model is asked to end a question turn with:
 // **Decision:** … · **Options:** a; b · **Recommend:** … · **Impact:** … · **Stage:** … · **Type:** …
+// The open items a turn ends with (profile open_items): one line, **Open:** <item>; <item>.
+const OPEN_LINE = /^\s*(?:[-*]\s*)?\*\*Open( items)?:\*\*\s*(.*)$/i
+export function openLineOf(text: string): string[] {
+  const line = (text ?? '').split('\n').reverse().find(l => OPEN_LINE.test(l))
+  if (!line) return []
+  return (line.match(OPEN_LINE)?.[2] ?? '').split(/;/).map(x => stripMd(x).replace(/\s+/g, ' ').trim()).filter(x => /[A-Za-z0-9]/.test(x) && x.length > 2).slice(0, 10)
+}
+// The text without that line, so the end-of-turn card reads the turn as before.
+export const withoutOpenLine = (text: string) => (text ?? '').split('\n').filter(l => !OPEN_LINE.test(l)).join('\n').trimEnd()
+// An item's proposal, written after it: "update the docs [file]". do, file or drop.
+const PROPOSAL = /\s*[\[(](do(?: now)?|file|drop)[\])]\s*$/i
+export function proposalOf(item: string): { text: string; proposal?: 'do' | 'file' | 'drop' } {
+  const m = item.match(PROPOSAL)
+  return m ? { text: item.slice(0, m.index).trim(), proposal: m[1].toLowerCase().replace(/ now$/, '') as 'do' | 'file' | 'drop' } : { text: item }
+}
+// Which of a turn's items are new, and which repeat an open one (the same words naming the work),
+// each with the proposal it was written with.
+export function itemsOfTurn(open: { id: string; text: string }[], texts: string[]) {
+  const split = texts.map(proposalOf)
+  const { raise, again } = matchItems(open, split.map(x => x.text))
+  const prop = (t: string) => split.find(x => x.text.toLowerCase() === t.toLowerCase())?.proposal
+  return {
+    raise: raise.map(t => ({ text: t, proposal: prop(t) })),
+    again: again.map(id => ({ id, proposal: split.find(x => matchItems([open.find(o => o.id === id)!], [x.text]).again.length)?.proposal })),
+  }
+}
+export function matchItems(open: { id: string; text: string }[], texts: string[]): { raise: string[]; again: string[] } {
+  const raise: string[] = [], again: string[] = []
+  for (const t of texts) {
+    // A text that names no work ("tidy up") matches only itself.
+    const same = open.find(o => o.text.toLowerCase() === t.toLowerCase() ||
+      (namingWords(o.text).size > 0 && namingWords(t).size > 0 && sameQuestion({ title: o.text }, { title: t }) && sameQuestion({ title: t }, { title: o.text })))
+    if (same) { if (!again.includes(same.id)) again.push(same.id) } else if (!raise.some(r => r.toLowerCase() === t.toLowerCase())) raise.push(t)
+  }
+  return { raise, again }
+}
+
 export function parseBriefLine(text: string) {
   const line = (text ?? '').split('\n').reverse().find(l => /\*\*Decision:\*\*/.test(l))
   if (!line) return null

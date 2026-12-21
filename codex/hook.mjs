@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { run, normalizeCommand } from '../store/aq.mjs'
 import { dataPaths } from '../store/paths.mjs'
 import { appendDiag } from '../store/diag.mjs'
-import { AUTH_FAILURE, AUTH_HINT, briefPrompt } from '../store/tools.mjs'
+import { AUTH_FAILURE, AUTH_HINT, briefPrompt, itemsPrompt, itemsText } from '../store/tools.mjs'
 import { world } from '../world/active.mjs'
 import { claim, deliver, resync } from './lane.mjs'
 
@@ -41,7 +41,7 @@ const answersText = answers => answers.length
   : ''
 // What the profile adds to every turn: its personal guidance, and with auto_cards the brief line.
 const guidance = overlay => overlay?.ok && overlay.active
-  ? [overlay.text, overlay.profile?.auto_cards === true ? briefPrompt(world) : '']
+  ? [overlay.text, overlay.profile?.auto_cards === true ? briefPrompt(world) : '', overlay.profile?.open_items === true ? itemsPrompt : '']
   : []
 
 // The exit code of a finished command call, from the session's record (Codex writes an
@@ -72,7 +72,7 @@ async function exitCodeWithin(transcript, callId, ms) {
 
 // --- events ---------------------------------------------------------------------------
 export async function handle(event, input, env = process.env) {
-  const l = claim({ thread: String(input.session_id ?? ''), cwd: String(input.cwd ?? ''), env })
+  const l = claim({ thread: String(input.session_id ?? ''), cwd: String(input.cwd ?? ''), busy: event === 'prompt' || event === 'post-tool', env })
   if (!l.ok || l.off) return null
   const s = l.sync
   const paused = !!s.paused
@@ -96,7 +96,13 @@ export async function handle(event, input, env = process.env) {
     const settled = SLASH_COMMAND.test(typed) ? { close: [], left: [] } : settledBy(openTurnEndCards(l), typed)
     if (settled.close.length) run('answered-here', { lane: l.lane, token: l.token, ids: settled.close.map(r => r.id) })
     if (paused) return null
-    return context('UserPromptSubmit', [...guidance(s.overlay), leftNote(settled.left), answersText(deliver(l, s.pending ?? [], [], { via: 'codex-prompt' }))])
+    // The thread's open items, back with each typed message, so the agent settles what it finished.
+    let items = ''
+    if (itemsOn(s) && !SLASH_COMMAND.test(typed)) {
+      const its = run('items', { lane: l.lane, cwd: l.cwd })
+      if (its.ok && its.items.length) { items = itemsText(its.items, l.lane); run('items-carried', { lane: l.lane, token: l.token }) }
+    }
+    return context('UserPromptSubmit', [...guidance(s.overlay), leftNote(settled.left), items, answersText(deliver(l, s.pending ?? [], [], { via: 'codex-prompt' }))])
   }
 
   if (event === 'post-tool') {
@@ -117,15 +123,29 @@ export async function handle(event, input, env = process.env) {
   }
 
   if (event === 'stop') {
+    const text = String(input.last_assistant_message ?? '')
+    const { openLineOf, withoutOpenLine, itemsOfTurn } = await import('../hooks/detect.ts')
+    // The turn's items are kept first, even when the turn goes on to take an answer or the lane is
+    // paused (a pause keeps cards local; items never leave the machine).
+    const texts = itemsOn(s) ? openLineOf(text) : []
+    if (texts.length) {
+      const open = run('items', { lane: l.lane, cwd: l.cwd })
+      const res = run('items-raise', { lane: l.lane, token: l.token, session: l.session, cwd: l.cwd, ...itemsOfTurn(open.ok ? open.items : [], texts) })
+      if (!res.ok) note(`open items not recorded: ${res.error}`)
+    }
     if (paused) return null
     const answers = deliver(l, s.pending ?? [], [], { via: 'codex-stop' })
     if (answers.length) return { decision: 'block', reason: answersText(answers) }
-    const text = String(input.last_assistant_message ?? '')
-    if (text && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true) await turnEndCard(l, input, text)
+    // The open items line is not part of the question the turn ended on.
+    const ending = itemsOn(s) ? withoutOpenLine(text) : text
+    if (ending && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true) await turnEndCard(l, input, ending)
     return null
   }
   return null
 }
+
+// Profile open_items: the agent names work it leaves open in an **Open:** line (docs/scenarios.md).
+const itemsOn = s => s.overlay?.ok && s.overlay.active && s.overlay.profile?.open_items === true
 
 const openTurnEndCards = l => (l.sync.requests ?? []).filter(r =>
   r.source === 'turn-end' && (r.lanes ?? []).some(x => x.lane === l.lane && x.outcome === 'open') && (!r.response || r.response === 'defer') && !CLOSED.includes(r.state))
