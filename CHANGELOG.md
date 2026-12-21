@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 — 2026-12-21
 
 Open items, to try out, behind a new profile switch `open_items` (off by default; turn it on in
 your own profile): work a turn leaves open that is not a question (a next step, a follow-up,
