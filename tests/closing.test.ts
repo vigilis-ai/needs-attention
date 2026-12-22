@@ -41,6 +41,19 @@ test('open items are read from the list, a single line and the old line, each wi
   expect(openLineOf('**Open questions:**\n- Which zone?')).toEqual([])
 })
 
+test('an indented list keeps its items apart, and a point under an item stays with it', async () => {
+  expect(openLineOf('**Open items:**\n  - **Do:** Update the price list\n  - **File:** The paper size bug')).toEqual(['Do: Update the price list', 'File: The paper size bug'])
+  expect(openLineOf('**Open items:**\n- Fix the labels:\n  - the small one\n- Update the docs')).toEqual(['Fix the labels: - the small one', 'Update the docs'])
+  expect(parseBriefLine('**Decision needed:** Ship it?\n   1. Now\n   2. Later')!.options).toEqual(['Now', 'Later'])
+})
+
+test('items on the heading line are kept when a list follows them', async () => {
+  const text = '**Open:** Update the price list [do]; The paper size bug [file]\n\n- Tests pass\n- Docs built'
+  expect(proposals(text)).toEqual([['Update the price list', 'do'], ['The paper size bug', 'file']])
+  expect(withoutOpenLine(`Merged.\n\n${text}`)).toContain('- Tests pass')
+  expect(proposals('**Open items:** Do: Update the price list\n- **File:** The paper size bug')).toEqual([['Update the price list', 'do'], ['The paper size bug', 'file']])
+})
+
 test('the open items block is taken out whole, and leaves a decision beside it as it was', async () => {
   expect(withoutOpenLine(ITEMS)).toBe('Merged.')
   expect(turnEndCardOf(withoutOpenLine(ITEMS))).toBe(null)
@@ -55,6 +68,24 @@ test('a reply that picks an option by number or as recommended is an answer; a b
     expect([t, replyKind(t, options)]).toEqual([t, 'answer'])
   for (const t of ['1?', '2 questions: is it safe?', '7, is that one?', 'why is 1 recommended?'])
     expect([t, replyKind(t, options)]).toEqual([t, 'question'])
+})
+
+test('a number or "recommended" picks nothing where no choice was offered, as a decimal, or as a question', async () => {
+  expect(replyKind('1. Why would we deploy now?', ['Go ahead'])).toBe('question')
+  for (const t of ['1.5 hours, is that enough?', 'as recommended? What does it cost?', 'go with the recommended one?'])
+    expect([t, replyKind(t, ['Now', 'Later'])]).toEqual([t, 'question'])
+})
+
+test('a question wrapped onto the next line keeps its options and footer', async () => {
+  for (const q of ['**Decision needed:** Send a summary\nof low stock?', '**Decision needed:**\nSend a summary of low stock?'])
+    expect(parseBriefLine(`${q}\n1. *(Recommended)* Yes\n2. No\n\n*prod, reversible · late · feature*`)).toMatchObject({ decision: 'Send a summary of low stock?', options: ['Yes', 'No'], recommendation: 'Yes', impact: 'prod' })
+  expect(parseBriefLine('**Decision needed:** What name?\n*repo, reversible · early · design*')).toMatchObject({ decision: 'What name?', impact: 'repo' })
+  // The old line keeps its own fields when a list follows it.
+  expect(parseBriefLine('**Decision:** Ship it? · **Options:** Now; Later\n\n- Tests pass')!.options).toEqual(['Now', 'Later'])
+})
+
+test('only the proposal at the end of an item is taken off it', async () => {
+  expect(proposals('**Open:** Explain what [do] means [do]')).toEqual([['Explain what [do] means', 'do']])
 })
 
 test('the forms the prompts show are the forms the hooks read', async () => {
