@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.0 — 2026-12-22
+
+The end of a turn is easier to read. A question now ends with **Decision needed** and numbered
+options, the recommended one first, and open items are a list with one per line (a single item stays
+on one line) instead of everything on one line. Replying `1`, `(1)`, `option 2` or `as recommended`
+in the session counts as an answer even when the rest of the reply asks something. The one-line forms
+are still read.
+
 ## 1.6.0 — 2026-12-21
 
 Open items, to try out, behind a new profile switch `open_items` (off by default; turn it on in

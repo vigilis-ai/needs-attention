@@ -193,7 +193,7 @@ async function postTurnEndCard($: any, text: string) {
   if (paused) return
   const ov = await aq($, 'overlay', {})
   if (!ov.ok || !ov.active || ov.profile?.auto_cards !== true) return
-  // The open items line is not part of the question the turn ended on.
+  // The open items block is not part of the question the turn ended on.
   const ending = itemsOn ? withoutOpenLine(text) : text
   const c = turnEndCardOf(ending)
   if (c) await publishTurnEndCard($, c, ending)
@@ -623,7 +623,7 @@ const QUIET_MS = 10_000
 const OPEN_MS = 6_000
 let quietPoll = false
 let autoCards = false
-// Profile open_items: the agent names work it leaves open in an **Open:** line (docs/scenarios.md).
+// Profile open_items: the agent names work it leaves open in a closing block (docs/scenarios.md).
 let itemsOn = false
 let itemToolRegistered = false
 let lastSyncAt = 0
@@ -643,9 +643,8 @@ async function readEvery($: any): Promise<number> {
 }
 const describeEvery = (every: number) => `read every ${every / 1000}s${every === QUIET_MS ? ' (quiet)' : every === OPEN_MS ? ' (a card is open here)' : ''}`
 
-// A turn that ends on a question can carry its own brief in one line (asked for in the system
-// prompt when auto_cards is on), e.g.
-// **Decision:** Ship 0.10.8? · **Options:** Go ahead; Wait · **Recommend:** Go ahead · **Impact:** prod, reversible · **Stage:** late · **Type:** ops
+// A turn that ends on a question can carry its own brief in a closing block (asked for in the system
+// prompt when auto_cards is on; the form is in store/tools.mjs).
 const BRIEF_PROMPT = briefPrompt(WORLD)
 // Cards are plain text: no markdown emphasis or code ticks.
 
@@ -1768,7 +1767,7 @@ export const register: Register = on => {
 
   // Reload personal guidance on each prompt, including queued response prompts.
   // Fresh composer context also gets the lane's outstanding dependencies.
-  // auto_cards: ask the model to end a question turn with a one-line brief the mod can read.
+  // auto_cards: ask the model to end a question turn with a decision block the mod can read.
   on('prompt.compose', async ($, e, next) => {
     if (dormant) return next(e)
     const r: any = await next(e)

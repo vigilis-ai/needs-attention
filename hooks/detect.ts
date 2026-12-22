@@ -90,22 +90,51 @@ export function offerOf(text: string): string | null {
   return sentencesOf(text).filter(t => OFFER.test(t)).at(-1) ?? null
 }
 
-// The one-line brief the model is asked to end a question turn with:
-// **Decision:** … · **Options:** a; b · **Recommend:** … · **Impact:** … · **Stage:** … · **Type:** …
-// The open items a turn ends with (profile open_items): one line, **Open:** <item>; <item>.
-const OPEN_LINE = /^\s*(?:[-*]\s*)?\*\*Open( items)?:\*\*\s*(.*)$/i
-export function openLineOf(text: string): string[] {
-  const line = (text ?? '').split('\n').reverse().find(l => OPEN_LINE.test(l))
-  if (!line) return []
-  return (line.match(OPEN_LINE)?.[2] ?? '').split(/;/).map(x => stripMd(x).replace(/\s+/g, ' ').trim()).filter(x => /[A-Za-z0-9]/.test(x) && x.length > 2).slice(0, 10)
+// The closing block a turn can end with: a bold heading, a short list under it, and for a decision a
+// footer. The prompts (store/tools.mjs) ask for these forms; the one-line forms before 1.7 are still read.
+//   **Decision needed:** <question>        **Open items, nothing needed from you:**
+//   1. (Recommended) <option>              - **Do:** <item>
+//   2. <option>                            - **File:** <item>
+//   *prod, reversible · late · ops*
+type Block = { start: number; end: number; inline: string; items: string[] }
+const indented = (l: string) => /^\s{2,}\S/.test(l)
+// The last line `head` matches, with the list under it. An item wrapped onto indented lines is one item.
+function blockOf(lines: string[], head: RegExp): Block | null {
+  const start = lines.findLastIndex(l => head.test(l))
+  if (start < 0) return null
+  const inline = lines[start]!.replace(head, '').trim()
+  const items: string[] = []
+  let end = start + 1, i = end
+  if (!lines[i]?.trim()) i++
+  while (i < lines.length && (ITEM.test(lines[i]!) || (items.length && indented(lines[i]!)))) {
+    if (ITEM.test(lines[i]!) && !(items.length && indented(lines[i]!))) items.push(lines[i]!.replace(ITEM, '').trim())
+    else items[items.length - 1] += ` ${lines[i]!.trim()}`
+    end = ++i
+    // A blank line between two items does not end the list.
+    if (!lines[i]?.trim() && ITEM.test(lines[i + 1] ?? '')) i++
+  }
+  return { start, end, inline, items }
 }
-// The text without that line, so the end-of-turn card reads the turn as before.
-export const withoutOpenLine = (text: string) => (text ?? '').split('\n').filter(l => !OPEN_LINE.test(l)).join('\n').trimEnd()
-// An item's proposal, written after it: "update the docs [file]". do, file or drop.
+
+// The open items a turn ends with (profile open_items).
+const OPEN_LINE = /^\s*(?:[-*]\s+)?\*\*Open(?: items?)?(?: \(\d+\))?(?:, nothing needed from you)?(?::\*\*|\*\*:)\s*/i
+export function openLineOf(text: string): string[] {
+  const b = blockOf((text ?? '').split('\n'), OPEN_LINE)
+  if (!b) return []
+  return (b.items.length ? b.items : b.inline.split(/;/)).map(x => stripMd(x).replace(/\s+/g, ' ').trim()).filter(x => /[A-Za-z0-9]/.test(x) && x.length > 2).slice(0, 10)
+}
+// The text without them, so the end-of-turn card reads the turn as before.
+export function withoutOpenLine(text: string): string {
+  const lines = (text ?? '').split('\n')
+  for (let b = blockOf(lines, OPEN_LINE); b; b = blockOf(lines, OPEN_LINE)) lines.splice(b.start, b.end - b.start)
+  return lines.join('\n').trimEnd()
+}
+// An item's proposal, written before it ("File: update the docs") or after it ("update the docs [file]").
+const PROPOSAL_FIRST = /^(do(?: now)?|file|drop):\s+/i
 const PROPOSAL = /\s*[\[(](do(?: now)?|file|drop)[\])]\s*$/i
 export function proposalOf(item: string): { text: string; proposal?: 'do' | 'file' | 'drop' } {
-  const m = item.match(PROPOSAL)
-  return m ? { text: item.slice(0, m.index).trim(), proposal: m[1].toLowerCase().replace(/ now$/, '') as 'do' | 'file' | 'drop' } : { text: item }
+  const m = item.match(PROPOSAL_FIRST) ?? item.match(PROPOSAL)
+  return m ? { text: item.replace(m[0], '').trim(), proposal: m[1]!.toLowerCase().replace(/ now$/, '') as 'do' | 'file' | 'drop' } : { text: item }
 }
 // Which of a turn's items are new, and which repeat an open one (the same words naming the work),
 // each with the proposal it was written with.
@@ -129,21 +158,44 @@ export function matchItems(open: { id: string; text: string }[], texts: string[]
   return { raise, again }
 }
 
+const DECISION_HEAD = /^\s*(?:[-*]\s+)?\*\*Decision(?: needed)?(?::\*\*|\*\*:)\s*/i
+const RECOMMENDED = /^\(recommended\)[:,]?\s*|\s*\(recommended\)$/i
+const IMPACTS = ['customer', 'prod', 'repo', 'local'], STAGES = ['early', 'mid', 'late']
+const WORK_TYPES = ['bugfix', 'feature', 'design', 'ops', 'security', 'research', 'docs']
+
+// A turn's decision and where it sits, in either form, or null.
+function decisionOf(text: string) {
+  const lines = (text ?? '').split('\n')
+  const oneLine = lines.findLastIndex(l => /\*\*Decision:\*\*/.test(l))
+  const b = blockOf(lines, DECISION_HEAD)
+  // One line that carries its fields itself, or a Decision line in mid-sentence.
+  if (oneLine >= 0 && (!b || oneLine > b.start || (oneLine === b.start && !b.items.length && /\*\*(Options|Recommend|Impact):\*\*/.test(b.inline)))) {
+    const field = (name: string) => lines[oneLine]!.match(new RegExp(`\\*\\*${name}:\\*\\*\\s*([^·\\n]*)`))?.[1]?.replace(/\*\*/g, '').trim() || undefined
+    return { start: oneLine, end: oneLine + 1, decision: field('Decision'), options: (field('Options') ?? '').split(/;|\|/).map(o => o.trim()).filter(Boolean),
+      recommendation: field('Recommend'), impact: field('Impact') ?? '', stage: field('Stage') ?? '', type: field('Type') ?? '', links: field('Links') }
+  }
+  if (!b) return null
+  const options = b.items.map(o => stripMd(o).replace(/^\*(?=\()|\*$/g, '').trim())
+  // The footer is the next line that is not blank, when it starts with an impact.
+  let at = b.end
+  while (at < lines.length && !lines[at]!.trim()) at++
+  const parts = stripMd(lines[at] ?? '').replace(/[*_]/g, '').split('·').map(x => x.trim())
+  const footer = new RegExp(`^(impact:\\s*)?(${IMPACTS.join('|')})\\b`, 'i').test(parts[0]!) && (parts.length > 1 || /reversible/i.test(parts[0]!))
+  const rest = footer ? parts.slice(1) : []
+  const part = (words: string[]) => rest.find(x => words.some(w => new RegExp(`^(\\w+:\\s*)?${w}$`, 'i').test(x))) ?? ''
+  return { start: b.start, end: footer ? at + 1 : b.end, decision: stripMd(b.inline).trim(), options: options.map(o => o.replace(RECOMMENDED, '').trim()).filter(Boolean),
+    recommendation: options.find(o => RECOMMENDED.test(o))?.replace(RECOMMENDED, '').trim() || undefined,
+    impact: footer ? parts[0]! : '', stage: part(STAGES), type: part(WORK_TYPES), links: rest.join(' ') || undefined }
+}
+
 export function parseBriefLine(text: string) {
-  const line = (text ?? '').split('\n').reverse().find(l => /\*\*Decision:\*\*/.test(l))
-  if (!line) return null
-  const field = (name: string) => line.match(new RegExp(`\\*\\*${name}:\\*\\*\\s*([^·\\n]*)`))?.[1]?.replace(/\*\*/g, '').trim() || undefined
-  const decision = field('Decision')
-  if (!decision) return null
-  const options = (field('Options') ?? '').split(/;|\|/).map(o => o.trim()).filter(Boolean).slice(0, 6)
-  const impactText = (field('Impact') ?? '').toLowerCase()
-  const impact = ['customer', 'prod', 'repo', 'local'].find(w => impactText.includes(w))
-  const reversible = /irreversible|not reversible/.test(impactText) ? false : /reversible/.test(impactText) ? true : undefined
-  const stage = ['early', 'mid', 'late'].find(w => (field('Stage') ?? '').toLowerCase().includes(w))
-  const work_type = ['bugfix', 'feature', 'design', 'ops', 'security', 'research', 'docs'].find(w => (field('Type') ?? '').toLowerCase().includes(w))
-  const recommendation = field('Recommend')?.slice(0, 100)
-  const links = linksOf(field('Links'))
-  return { decision, options, recommendation, impact, reversible, stage, work_type, ...(links ? { links } : {}) }
+  const d = decisionOf(text)
+  if (!d?.decision) return null
+  const has = (words: string[], t: string) => words.find(w => t.toLowerCase().includes(w))
+  const reversible = /irreversible|not reversible/i.test(d.impact) ? false : /reversible/i.test(d.impact) ? true : undefined
+  const links = linksOf(d.links)
+  return { decision: d.decision, options: d.options.slice(0, 6), recommendation: d.recommendation?.slice(0, 100), impact: has(IMPACTS, d.impact), reversible,
+    stage: has(STAGES, d.stage), work_type: has(WORK_TYPES, d.type), ...(links ? { links } : {}) }
 }
 
 // --- What the work belongs to, and what kind of work it is -----------------------------------
@@ -305,14 +357,17 @@ export type TurnEndCard = {
   situation?: string
 }
 
-// The card a turn's final text raises, or null: a Decision line wins, else a question its last
+// The card a turn's final text raises, or null: a decision block wins, else a question its last
 // paragraph asks.
 export function turnEndCardOf(text: string): TurnEndCard | null {
   const q = questionOf(text)
   const b = parseBriefLine(text)
   if (!q && !b) return null
   const options = b && b.options.length >= 2 ? b.options : undefined
-  const before = (text ?? '').trim().split(/\n\s*\n/).filter(p => !/\*\*Decision:\*\*/.test(p)).at(-1)?.trim()
+  // What the turn said just before its decision, without the options and footer.
+  const d = b ? decisionOf(text) : null
+  const rest = d ? (text ?? '').split('\n').toSpliced(d.start, d.end - d.start).join('\n') : ''
+  const before = rest.trim().split(/\n\s*\n/).at(-1)?.trim()
   return {
     title: clip(b?.decision ?? q!.title, 100),
     ask: b ? clip(b.decision, 1200) : q!.ask,
@@ -365,6 +420,11 @@ export function replyKind(text: string, options: string[] = []): 'none' | 'quest
   if (!t) return 'answer'
   if (/^\W*please\b/i.test(t) && ASKS.test(t)) return 'question'
   if (YES_NO.test(t) || /^\W*(sure,?\s+)?why not\W*$/i.test(t)) return 'answer'
+  // An option picked by its number ("1", "(1)", "option 2, but …") or as the recommended one. "1?" and
+  // "2 questions" pick nothing.
+  const n = Number(t.match(/^\W*(?:option |number )?(\d)(?=\W*$|\s*[.,;:)!\u2013\u2014-]|\s+(?:and|but|please|then|with)\b)/i)?.[1] ?? 0)
+  if (n >= 1 && n <= options.length && !/^\W*\w*\s*\d\W*\?\W*$/.test(t)) return 'answer'
+  if (options.length && /^\W*(as recommended|((let's )?go with|take|use|do) (the|your) recommend(ed|ation)|recommended\W*$)/i.test(t) && !/^[^.,;]*\?\W*$/.test(t)) return 'answer'
   const words = (s: string) => ` ${s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `
   const low = words(t)
   // "Go ahead" is every go-ahead card's option, not a choice the words name ("what if we go ahead?").
