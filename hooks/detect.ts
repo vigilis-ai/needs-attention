@@ -186,9 +186,9 @@ function decisionOf(text: string) {
   const oneLine = lines.findLastIndex(l => /\*\*Decision:\*\*/.test(l))
   const b = blockOf(lines, DECISION_HEAD, l => !footerOf(l))
   // One line that carries its fields itself, or a Decision line in mid-sentence.
-  if (oneLine >= 0 && (!b || oneLine > b.start || (oneLine === b.start && /\*\*(Options|Recommend|Impact):\*\*/.test(b.inline)))) {
+  if (oneLine >= 0 && (!b || oneLine > b.start || (oneLine === b.start && (!b.items.length || /\*\*(Options|Recommend|Impact):\*\*/.test(b.inline))))) {
     const field = (name: string) => lines[oneLine]!.match(new RegExp(`\\*\\*${name}:\\*\\*\\s*([^·\\n]*)`))?.[1]?.replace(/\*\*/g, '').trim() || undefined
-    return { start: oneLine, end: oneLine + 1, decision: field('Decision'), options: (field('Options') ?? '').split(/;|\|/).map(o => o.trim()).filter(Boolean),
+    return { oneLine: true, start: oneLine, end: oneLine + 1, decision: field('Decision'), options: (field('Options') ?? '').split(/;|\|/).map(o => o.trim()).filter(Boolean),
       recommendation: field('Recommend'), impact: field('Impact') ?? '', stage: field('Stage') ?? '', type: field('Type') ?? '', links: field('Links') }
   }
   if (!b) return null
@@ -197,9 +197,11 @@ function decisionOf(text: string) {
   let at = b.end
   while (at < lines.length && !lines[at]!.trim()) at++
   const footer = footerOf(lines[at])
+  // "Decision needed" written as prose, with more after it, is not the block: the turn's last question counts.
+  if (!options.length && !footer && lines.slice(b.end).some(l => l.trim())) return null
   const rest = footer?.slice(1) ?? []
   const part = (words: string[]) => rest.find(x => words.some(w => new RegExp(`^(\\w+:\\s*)?${w}$`, 'i').test(x))) ?? ''
-  return { start: b.start, end: footer ? at + 1 : b.end, decision: stripMd(b.inline).trim(), options: options.map(o => o.replace(RECOMMENDED, '').trim()).filter(Boolean),
+  return { oneLine: false, start: b.start, end: footer ? at + 1 : b.end, decision: stripMd(b.inline).trim(), options: options.map(o => o.replace(RECOMMENDED, '').trim()).filter(Boolean),
     recommendation: options.find(o => RECOMMENDED.test(o))?.replace(RECOMMENDED, '').trim() || undefined,
     impact: footer?.[0] ?? '', stage: part(STAGES), type: part(WORK_TYPES), links: rest.join(' ') || undefined }
 }
@@ -382,8 +384,8 @@ export function turnEndCardOf(text: string): TurnEndCard | null {
   const options = b && b.options.length >= 2 ? b.options : undefined
   // What the turn said just before its decision, without the options and footer.
   const d = b ? decisionOf(text) : null
-  const rest = d ? (text ?? '').split('\n').toSpliced(d.start, d.end - d.start).join('\n') : ''
-  const before = rest.trim().split(/\n\s*\n/).at(-1)?.trim()
+  const rest = d && !d.oneLine ? (text ?? '').split('\n').toSpliced(d.start, d.end - d.start).join('\n') : text ?? ''
+  const before = rest.trim().split(/\n\s*\n/).filter(p => !/\*\*Decision:\*\*/.test(p)).at(-1)?.trim()
   return {
     title: clip(b?.decision ?? q!.title, 100),
     ask: b ? clip(b.decision, 1200) : q!.ask,

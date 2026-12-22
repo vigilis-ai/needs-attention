@@ -84,6 +84,10 @@ test('a question wrapped onto the next line keeps its options and footer', async
   expect(parseBriefLine('**Decision:** Ship it? · **Options:** Now; Later\n\n- Tests pass')!.options).toEqual(['Now', 'Later'])
 })
 
+test('"Decision needed" as prose with a later question leaves the later question as the card', async () => {
+  expect(turnEndCardOf('**Decision needed:** The price list is updated but not live. Should I publish it?\n\n**Next:** the label printer. Should I start on it?')!.title).toBe('Should I start on it?')
+})
+
 test('only the proposal at the end of an item is taken off it', async () => {
   expect(proposals('**Open:** Explain what [do] means [do]')).toEqual([['Explain what [do] means', 'do']])
 })
