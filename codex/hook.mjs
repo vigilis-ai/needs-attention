@@ -39,7 +39,7 @@ const context = (event, parts) => {
 const answersText = answers => answers.length
   ? `Needs Attention: the user answered from their queue. Act on each answer now:\n${answers.join('\n\n')}`
   : ''
-// What the profile adds to every turn: its personal guidance, and with auto_cards the brief line.
+// What the profile adds to every turn: its personal guidance, and with auto_cards the decision block.
 const guidance = overlay => overlay?.ok && overlay.active
   ? [overlay.text, overlay.profile?.auto_cards === true ? briefPrompt(world) : '', overlay.profile?.open_items === true ? itemsPrompt : '']
   : []
@@ -136,7 +136,7 @@ export async function handle(event, input, env = process.env) {
     if (paused) return null
     const answers = deliver(l, s.pending ?? [], [], { via: 'codex-stop' })
     if (answers.length) return { decision: 'block', reason: answersText(answers) }
-    // The open items line is not part of the question the turn ended on.
+    // The open items block is not part of the question the turn ended on.
     const ending = itemsOn(s) ? withoutOpenLine(text) : text
     if (ending && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true) await turnEndCard(l, input, ending)
     return null
@@ -144,7 +144,7 @@ export async function handle(event, input, env = process.env) {
   return null
 }
 
-// Profile open_items: the agent names work it leaves open in an **Open:** line (docs/scenarios.md).
+// Profile open_items: the agent names work it leaves open in a closing block (docs/scenarios.md).
 const itemsOn = s => s.overlay?.ok && s.overlay.active && s.overlay.profile?.open_items === true
 
 const openTurnEndCards = l => (l.sync.requests ?? []).filter(r =>

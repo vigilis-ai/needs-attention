@@ -43,20 +43,46 @@ S14: a lane belongs to a session id, and the copy gets a lane of its own. The mo
 
 When a rule cannot tell, the card stays open: an extra card costs a dismissal, a lost one costs the decision.
 
+## Closing blocks
+
+A turn that leaves something open ends with one of two blocks. They share a shape, so the heading alone says whether the person is needed:
+
+```markdown
+**Decision needed:** Send a daily summary of low stock?
+1. (Recommended) Yes, by email to me
+2. Yes, on the shop page
+3. No, only when it runs out
+
+*prod, reversible · late · feature*
+```
+
+```markdown
+**Open items, nothing needed from you:**
+- **Do:** Update the price list
+- **File:** The paper size bug
+```
+
+- **The recommended option is first**, so `1` picks it. `(1)`, `option 2` and `as recommended` are answers too; `1?` is a question back.
+- **The shape follows the length.** One open item is a single line. Two to seven are a list, in the order Do, File, Drop. More than seven are joined, so none is lost.
+- **Never a table.** A narrow terminal breaks one; a list item only wraps.
+- The one-line forms before these (`**Decision:** … · **Options:** …`, `**Open:** a [do]; b`) are still read, for sessions already running.
+
+The prompts are in `store/tools.mjs`, the parser in `hooks/detect.ts`, the tests in `tests/closing.test.ts`.
+
 ## Open items (dogfooding)
 
 Built, behind the profile switch `open_items` (off by default; turn it on in your own profile): getting on and off the list, the agent's turn (grooming step 1), the wrap-up card (step 2), the digest (step 3), and a count in the status line. Not built yet: tracing to sinks and brokers, and an item that becomes a card on its own; until then the agent publishes a card itself for an item that blocks work.
 
 Items outnumber decisions, so a card each would bury the decisions. They would go in a list per session, kept in the same local store.
 
-**Getting on the list.** The agent ends a turn with its open items in a fixed form; the hooks read it, as they read the Decision line.
+**Getting on the list.** The agent ends a turn with its open items in a fixed form; the hooks read it, as they read the decision block (Closing blocks, below).
 
 **Getting off it.** Every item ends in a named state: done, answered, filed (with its id), moved to another session, or dropped by the person. Silence and session end never close one.
 
 **Grooming.** Nobody should have to remember to look:
 
 1. **The agent, each turn.** It gets the list back with the person's message, and marks what that message or its own work settled. The agent may mark an item done or filed. Only the person drops one.
-2. **The person, when a session wraps up or goes quiet.** One card for the whole list, never one per item: "4 open items left in web", with the agent's proposal for each (do now, file, drop). One press accepts them all. The agent writes its proposal after each item in the Open line (`[do]`, `[file]`, `[drop]`), so the card needs no extra turn. The card comes when the session ends, or when its items have gone 30 minutes without anything typed and it is not mid-turn. Any running session checks, so a Codex session, or one that crashed, is covered too.
+2. **The person, when a session wraps up or goes quiet.** One card for the whole list, never one per item: "4 open items left in web", with the agent's proposal for each (do now, file, drop). One press accepts them all. The agent starts each item with its proposal (Do, File, Drop), so the card needs no extra turn. The card comes when the session ends, or when its items have gone 30 minutes without anything typed and it is not mid-turn. Any running session checks, so a Codex session, or one that crashed, is covered too.
 3. **A digest across sessions.** Items whose session is gone come back as one card per folder, oldest first. Until then the pane and the status line show only a count.
 
 **Answering the card.** "Accept the proposals" drops the items proposed for dropping, and marks the rest agreed. "Keep them all open" changes nothing. A reply settles items one by one: `drop it-1a2b3c, done it-4d5e6f, file it-7a8b9c`. A live session gets the answer and does the agreed items; agreed items of a session that has ended go to the next session in that folder. An item already on a card goes on a new one only once a later turn has touched it again.

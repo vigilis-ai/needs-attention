@@ -36,25 +36,36 @@ export const publishSchema = WORLD => ({
   },
 })
 
-// A turn that ends on a question can carry its own brief in one line, asked for in the agent's
-// context when the profile's auto_cards is on (hooks/detect.ts parseBriefLine reads it), e.g.
-// **Decision:** Ship 0.10.8? · **Options:** Go ahead; Wait · **Recommend:** Go ahead · **Impact:** prod, reversible · **Stage:** late · **Type:** ops
+// The two blocks a turn can end with, asked for in the agent's context and read by hooks/detect.ts
+// (parseBriefLine, openLineOf). Both are a bold heading over a short list, never a table: a table
+// breaks when a narrow terminal wraps it, and a list item only wraps.
+// A decision, when the profile's auto_cards is on. The recommended option is first, so "1" picks it.
 export const briefPrompt = WORLD =>
-  'Needs Attention: when you end a turn with a question the user must answer before you can continue, finish with one line in this form, ' +
-  'so it becomes a card the user can answer from anywhere: ' +
-  '**Decision:** <the question> · **Options:** <option>; <option> · **Recommend:** <option> · **Impact:** <local|repo|prod|customer>, <reversible|irreversible> · ' +
-  '**Stage:** <early|mid|late> · **Type:** <bugfix|feature|design|ops|security|research|docs>' +
-  (WORLD.briefLinks ? ` · **Links:** <${WORLD.briefLinks}>. Leave Links out when no id is known, and leave` : '. Leave') +
-  ' the whole line out when the turn does not end on such a question.'
+  'Needs Attention: when you end a turn with a question the user must answer before you can continue, finish with this block, ' +
+  'so it becomes a card the user can answer from anywhere:\n\n' +
+  '**Decision needed:** <the question>\n' +
+  '1. (Recommended) <option>\n' +
+  '2. <option>\n\n' +
+  `*<local|repo|prod|customer>, <reversible|irreversible> · <early|mid|late> · <bugfix|feature|design|ops|security|research|docs>${WORLD.briefLinks ? ' · <links>' : ''}*\n\n` +
+  'Put the option you recommend first and start it with "(Recommended)"; if you recommend none, leave the word out. Two to four options, each on its own numbered line and short enough ' +
+  'to fit on it (about 60 characters): explain them above the block, not in it. A yes/no question gets the same list. A question with no set answers has no list. ' +
+  'The user may reply with just a number, or "as recommended". The last line says what the decision touches, how far along the work is and its type' +
+  (WORLD.briefLinks ? `, then links: ${WORLD.briefLinks}. Leave links out when no id is known` : '') +
+  '. No table. Leave the whole block out when the turn does not end on such a question.'
 
 // Open items (profile open_items): work a turn leaves open that is not a decision for the person.
-// The agent names them in one line the hosts read (hooks/detect.ts openLineOf), and settles them
-// with attention_item. Only the person drops one.
+// The agent settles them with attention_item. Only the person drops one.
 export const itemsPrompt =
   'Needs Attention open items: when you end a turn leaving work open that must not be lost (a next step not done yet, a follow-up, ' +
-  'something to file), finish with one line: **Open:** <item> [do|file|drop]; <item> [do|file|drop]. Name each item in a few words, as a task, ' +
-  'and after it what you propose: [do] to do it next, [file] to put it in a tracker, [drop] if it is not worth doing. When the session goes ' +
-  'quiet or ends, the user gets your proposals on one card. Leave the line out ' +
+  'something to file), finish with this block:\n\n' +
+  '**Open items, nothing needed from you:**\n' +
+  '- **Do:** <item>\n' +
+  '- **File:** <item>\n' +
+  '- **Drop:** <item>\n\n' +
+  'Start each item with what you propose: Do to do it next, File to put it in a tracker, Drop if it is not worth doing. List them in that order, one per line, ' +
+  'each a task in a few words (about 60 characters). For a single item use one line: **Open item, nothing needed from you:** Do: <item>. ' +
+  'For more than seven, join related ones so none is lost. No table. The block replaces a list of next steps: do not also write the same steps above it. ' +
+  'When the session goes quiet or ends, the user gets your proposals on one card. Leave the block out ' +
   'when nothing is left open, and do not put a question for the user there: a question still ends the turn as a question. ' +
   'With each message from the user you get this session\'s open items back: when you finish one, or file it in a tracker, call ' +
   'attention_item (done, or filed with the id). Never drop an item yourself; the user does.'
@@ -67,7 +78,7 @@ export const ITEM_SCHEMA = {
   },
 }
 export const ITEM_TOOL_DESCRIPTION =
-  "Settle one of this session's open items (raised with an **Open:** line): done when the work is finished, filed when it is now tracked elsewhere. " +
+  "Settle one of this session's open items (raised in an open items block): done when the work is finished, filed when it is now tracked elsewhere. " +
   'Only the user drops an item; never mark one done that is not.'
 // The open items given back to the agent with the person's message.
 export const itemsText = (items, lane) => items.length

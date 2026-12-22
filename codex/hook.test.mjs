@@ -126,7 +126,7 @@ test('a credential failure gets the publish hint', () => {
 
 test('with auto_cards, a turn ending on a question becomes a card; typing in the session closes it', () => {
   profile({ auto_cards: true })
-  assert.match(ctx(hook('session-start', { source: 'startup' })), /\*\*Decision:\*\*/, 'the brief line is asked for')
+  assert.match(ctx(hook('session-start', { source: 'startup' })), /\*\*Decision needed:\*\*/, 'the decision block is asked for')
   hook('stop', { last_assistant_message: 'The build is ready.\n\nShould I deploy it to staging now?', stop_hook_active: false })
   const posted = aq('list').requests.filter(r => r.source === 'turn-end')
   assert.equal(posted.length, 1)
@@ -194,7 +194,7 @@ test('with open_items, a turn\'s Open line is kept as items, given back with the
   hook('stop', { last_assistant_message: 'Merged.\n\n**Open:** Update the toolkit; File the resume gap', stop_hook_active: false })
   assert.equal(aq('items', { all: true }).items.length, 0, 'off: no items')
   profile({ auto_cards: true, open_items: true })
-  assert.match(ctx(hook('session-start', { source: 'startup' })), /\*\*Open:\*\*/, 'the Open line is asked for')
+  assert.match(ctx(hook('session-start', { source: 'startup' })), /\*\*Open items, nothing needed from you:\*\*/, 'the open items block is asked for')
   hook('stop', { last_assistant_message: 'Merged.\n\n**Open:** Update the toolkit; File the resume gap', stop_hook_active: false, turn_id: 'turn-2' })
   const its = aq('items', { all: true }).items
   assert.deepEqual(its.map(i => i.text), ['Update the toolkit', 'File the resume gap'])
