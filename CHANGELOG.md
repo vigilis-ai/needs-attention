@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.8.0 — 2026-12-22
+## 1.8.0 — 2026-12-23
 
 A wrap-up card follows its items. When the last one is settled the card closes by itself, recorded as
 closed because its items were settled; until then it lists only what is still open. Before, it stayed
