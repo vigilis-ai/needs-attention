@@ -5,7 +5,7 @@ const card = (id: string, lanes: string[], origin = lanes[0], state = 'awaiting_
   defer_consequence: 'test waits', origin_lane: origin, state, rev: 1, created_at: '2026-11-14T12:00:00Z', updated_at: '2026-11-14T12:00:00Z',
   lanes: lanes.map(lane => ({ lane, delivery: 'none', outcome: 'open', last_seen: null, busy: false })),
 })
-function fixture(on: any, mode?: string) {
+function fixture(on: any, mode?: string, responded: any = { ok: true, rev: 2, state: 'human_responded' }) {
   const clock = mock.clock(on)
   mock.env(on, { AQ_LANE: 'worker-a', AQ_PANE: '1', ...(mode ? { AQ_VIEW: mode } : {}) })
   let cards = [card('own', ['worker-a']), card('shared', ['worker-b', 'worker-a'], 'worker-b'), card('other', ['worker-b'])]
@@ -20,7 +20,7 @@ function fixture(on: any, mode?: string) {
   on('process.run', (_: any, e: any) => {
     const cmd = e.argv[3], args = JSON.parse(e.argv[4]); calls.push({ cmd, args })
     const data = cmd === 'sync' ? { ok: true, owner: true, now: '2026-11-14T12:00:00Z', requests: cards, pending: [], watch: [] }
-      : cmd === 'respond' ? { ok: true, rev: 2, state: 'human_responded' }
+      : cmd === 'respond' ? responded
       : cmd === 'brief' ? { ok: true, text: 'Only worker-a dependencies' } : { ok: true }
     return { value: { exitCode: 0, stdout: JSON.stringify(data), stderr: '' } }
   })
@@ -309,4 +309,34 @@ test('cards from sessions not seen for a day go first, in their own colour, and 
   expect(await ui.find({ type: 'Button', label: '[Dismiss 1 not seen]' })).toBeDefined()
   await ui.press({ key: 'dismiss-old' })
   expect(f.calls.filter(c => c.cmd === 'dismiss').map(c => c.args.id)).toEqual(['old'])
+})
+
+test('a card that closes while its reply is written stays until it is sent, and the words are shown back', async ($, on) => {
+  const f = fixture(on, undefined, { ok: false, error: 'stale', closed: true, detail: 'the card closed by itself' })
+  await startWith($, f, [card('one', ['worker-a'])])
+  const ui = await inline($)
+  await ui.press({ key: 'reply-one' })
+  f.setCards([])
+  await f.clock.advance(2000)
+  const input = await ui.find({ type: 'Input', key: 'input-one' })
+  expect(input).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /closed while you were writing/ })).toBeDefined()
+  await ui.input({ key: 'input-one', text: 'please wait for Monday' })
+  await f.clock.advance(2000)
+  await f.clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: /you wrote: please wait for Monday/ })).toBeDefined()
+  expect(await ui.find({ type: 'Input', key: 'input-one' })).toBeUndefined()
+})
+
+test('a card that closed under an abandoned reply is let go after five minutes', async ($, on) => {
+  const f = fixture(on)
+  await startWith($, f, [card('one', ['worker-a'])])
+  const ui = await inline($)
+  await ui.press({ key: 'reply-one' })
+  f.setCards([])
+  await f.clock.advance(2000)
+  expect(await ui.find({ type: 'Input', key: 'input-one' })).toBeDefined()
+  await f.clock.advance(300_000)
+  await f.clock.advance(2000)
+  expect(await ui.find({ type: 'Input', key: 'input-one' })).toBeUndefined()
 })

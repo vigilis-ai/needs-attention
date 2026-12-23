@@ -8,7 +8,8 @@ export type NkLane = {
   redelivered: boolean
   claimed_at: string | null
   delivery: 'none' | 'pending' | 'delivered' | 'recheck'
-  outcome: 'open' | 'verified' | 'acknowledged' | 'withdrawn'
+  /** settled: a wrap-up card whose items were all settled while it waited. */
+  outcome: 'open' | 'verified' | 'acknowledged' | 'withdrawn' | 'settled'
   delivered_at: string | null
   outcome_at: string | null
   session: string | null
@@ -32,7 +33,7 @@ export type NkRequest = {
   self_check?: string | null
   domain?: string | null
   ask_type?: 'go-ahead' | 'choice' | 'hands-on' | 'check-in' | null
-  source?: 'agent' | 'turn-end' | null
+  source?: 'agent' | 'turn-end' | 'wrap-up' | null
   scope: string | null
   options: string[] | null
   origin_lane: string

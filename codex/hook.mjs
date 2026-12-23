@@ -100,7 +100,7 @@ export async function handle(event, input, env = process.env) {
     let items = ''
     if (itemsOn(s) && !SLASH_COMMAND.test(typed)) {
       const its = run('items', { lane: l.lane, cwd: l.cwd })
-      if (its.ok && its.items.length) { items = itemsText(its.items, l.lane); run('items-carried', { lane: l.lane, token: l.token }) }
+      if (its.ok && its.items.length) { items = itemsText(its.items, l.lane); run('items-carried', { lane: l.lane, token: l.token, typed }) }
     }
     return context('UserPromptSubmit', [...guidance(s.overlay), leftNote(settled.left), items, answersText(deliver(l, s.pending ?? [], [], { via: 'codex-prompt' }))])
   }

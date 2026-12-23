@@ -13,6 +13,8 @@ A broker lets a person answer a session's asks from somewhere other than that se
 | `edge_answers({ sessionId, marker })` | Returns at once: `{ answers: [{ answerId, askId, marker, response, text, via }], known: [askId…] }`, `known` being this session's asks the broker holds (an ask it does not know is sent again). |
 | `edge_ack({ answerId, result, marker })` | `result` is `delivered` (applied in the session) or `stale` (refused: the ask was no longer open there). |
 
+An ask the broker refuses is tried again after a minute, then less and less often, and does not hold back the others. When a card closes after its session has ended, another session with the same broker sends its final state.
+
 Nothing is held open. While a session waits at the prompt with an open ask of its own, it calls `edge_answers` every 20 s (every 60 s once the ask has waited ten minutes), and not at all otherwise. While the network is out, every call is held (see `hooks/broker.ts`).
 
 Optional, when the edge sets `stats: true`: `attention_stats({ since, groupBy })`, `attention_overview()` and `attention_sessions()`, read by `/needs-attention stats` and the Insights view.
@@ -25,12 +27,12 @@ Optional, when the edge sets `stats: true`: `attention_stats({ since, groupBy })
 | `askedAt`, `answeredAt`, `closedAt` | ISO times |
 | `repo`, `lane`, `sessionId` | labels |
 | `remote` | the session's Remote Control id, when on |
-| `marker` | the session's position when it asked: `m<messages in the conversation>`; it changes the moment the person types |
+| `marker` | the session's position when it asked: `m<messages in the conversation>`; it changes the moment the person types. A card raised without a position, such as a wrap-up card, has `c:<card id>` |
 | `kind` | go-ahead, choice, hands-on, check-in |
 | `options`, `recommendation` | short labels; the recommendation is one of the options or null |
 | `state` | open, answered, closed, withdrawn |
 | `links` | the world's link kinds, ids only |
-| `attrs` | labels: `domain`, `stage`, `impact`, `reversible`, `work_type`, `confidence`, `source` (agent or turn-end) |
+| `attrs` | labels: `domain`, `stage`, `impact`, `reversible`, `work_type`, `confidence`, `source` (agent, turn-end or wrap-up), `closed_by` (items-settled, on a wrap-up card whose items were settled while it waited) |
 | `brief` | private text: `{ situation, decision, options: [{ label, consequence }] }` |
 
 ## An edge

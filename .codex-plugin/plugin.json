@@ -1,6 +1,6 @@
 {
   "name": "needs-attention",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Needs Attention queue for Codex: agents publish human dependencies to the queue every session on the machine shares, and the answers come back to the thread that asked.",
   "author": {
     "name": "Kevin Glynn and Stephen Fisher"

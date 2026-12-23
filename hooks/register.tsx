@@ -708,10 +708,15 @@ async function deliver($: any, d: { id: string; rev: number; marker: string; mes
 
 // What the broker edge needs from this session.
 function edgeHost($: any): EdgeHost {
-  return { lane, requests: lastRequests, busy: isBusy, onDelivered: () => kick($) }
+  return { lane, requests: lastRequests, left: brokerLeft, busy: isBusy, onDelivered: () => kick($) }
 }
 
+// A card that closed while its reply is being written is held this long.
+const HOLD_REPLY_MS = 300_000
+let heldSince = 0
 let firstSyncDone = false
+// Cards closed here that the broker still holds open (store: brokerLeft).
+let brokerLeft: string[] = []
 async function poll($: any) {
   if (!lane) return
   if (isPolling) { trace.count('poll skipped: previous poll still running'); return }
@@ -746,6 +751,7 @@ async function poll($: any) {
     if (isOwner) warnedNotOwner = false
     watch = s.watch
     lastRequests = s.requests ?? []
+    brokerLeft = Array.isArray(s.broker_left) ? s.broker_left : []
     if (lastRequests.some(r => r.id === unlisted)) unlisted = ''
     if (isOwner && carryFrom) await carryOver($)
     if (isOwner && typeof s.paused === 'boolean' && s.paused !== paused) {
@@ -768,7 +774,16 @@ async function poll($: any) {
       void brokerListen($, t, edgeHost($))
     }
     if (isOwner && (s.overlay?.profile?.ledger === true || (typeof s.overlay?.profile?.ledger === 'string' && s.overlay.profile.ledger))) sendLedger($)
-    await update($, snapshot, () => ({ now: s.now, requests: s.requests, overlay: s.overlay, ...(itemsOn ? { items: s.items ?? 0 } : {}) }))
+    // A card that closed while the person writes a reply to it stays until they send or cancel, so
+    // what they typed is not lost with it; sending says it closed, and shows their words back.
+    const writing = await read($, replyTo)
+    const gone = writing && !(s.requests ?? []).some((r: NkRequest) => r.id === writing) ? ((await read($, snapshot)) as NkSnapshot | null)?.requests.find(r => r.id === writing) : undefined
+    if (!gone) heldSince = 0
+    else if (!heldSince) heldSince = t
+    const isHeld = !!gone && t - heldSince < HOLD_REPLY_MS
+    if (gone && !isHeld) await update($, replyTo, () => null)
+    const was = isHeld ? { ...gone, note: 'This card closed while you were writing. Sending records nothing, but shows your words back to copy.' } : undefined
+    await update($, snapshot, () => ({ now: s.now, requests: was ? [...s.requests, was] : s.requests, overlay: s.overlay, ...(itemsOn ? { items: s.items ?? 0 } : {}) }))
     if (isPaneLane) {
       const view = (await read($, paneView)) ?? 'lane'
       const visible = requestsInView(s.requests, view, await read($, paneRepo))
@@ -798,12 +813,15 @@ function kick($: any) {
 }
 
 async function respond($: any, r: NkRequest, response: string, text?: string) {
-  const res = await aq($, 'respond', { id: r.id, rev: r.rev, response, text, via: 'pane' })
+  // A wrap-up card's list can shrink between being drawn and being answered: say which items it had.
+  const shown = r.source === 'wrap-up' ? [...r.ask.matchAll(/^- (it-[0-9a-f]{6}):/gm)].map(m => m[1]) : undefined
+  const res = await aq($, 'respond', { id: r.id, rev: r.rev, response, text, via: 'pane', ...(shown ? { shown } : {}) })
+  const late = (res.already_settled ?? []) as { id: string; state: string }[]
   const msg = res.ok
-    ? `${r.id}: ${response} recorded (rev ${res.rev}) · ${res.state.replace(/_/g, ' ')}`
-    : `${r.id}: NOT recorded: ${res.error}${res.detail ? ` (${res.detail})` : ''}`
+    ? `${r.id}: ${response} recorded (rev ${res.rev}) · ${res.state.replace(/_/g, ' ')}${late.length ? ` · already settled: ${late.map(i => `${i.id} ${i.state}`).join(', ')}` : ''}`
+    : `${r.id}: NOT recorded: ${res.error}${res.detail ? ` (${res.detail})` : ''}${text && res.closed && !r.options?.includes(text) ? ` · you wrote: ${text}` : ''}`
   await update($, flash, () => msg)
-  if (res.ok) {
+  if (res.ok || res.closed) {
     await update($, replyTo, () => null)
     await update($, paneCursor, () => null)
   }
@@ -1421,6 +1439,7 @@ async function renderPane($: any, e: any) {
     if (l.outcome === 'verified') return `✓ check passed ${ago(l.outcome_at)}`
     if (l.outcome === 'acknowledged') return `✓ acknowledged ${ago(l.outcome_at)}`
     if (l.outcome === 'withdrawn') return 'withdrawn by agent (not fixed)'
+    if (l.outcome === 'settled') return `✓ items settled ${ago(l.outcome_at)}`
     const again = l.redelivered ? ' · redelivery' : ''
     if (l.delivery === 'pending') return (online(l) ? `delivering…${again} (${where})` : `held for delivery${again} (lane offline)`)
     if (l.recheck_failures) {
@@ -1816,7 +1835,7 @@ export const register: Register = on => {
       const its = await aq($, 'items', { lane, cwd })
       if (its.ok && its.items.length) {
         context.push(itemsText(its.items, lane))
-        void aq($, 'items-carried', { lane, token }).catch(() => {})
+        void aq($, 'items-carried', { lane, token, ...(DELIVERY_TAG.test(e.text) ? {} : { typed: e.text }) }).catch(() => {})
       }
     }
     if (needsBrief && e.origin.kind === 'composer') {
@@ -1895,7 +1914,7 @@ export const register: Register = on => {
   on('tool.run', { tool: 'mcp__needs-attention__attention_item' }, async ($, e) => {
     if (!isOwner) return notOwnerResult($)
     const a = e as any
-    const res = await aq($, 'item-settle', { id: a.id, lane, token, state: a.state, filed_as: a.filed_as, by: 'agent', where: 'session' })
+    const res = await aq($, 'item-settle', { id: a.id, lane, token, state: a.state, filed_as: a.filed_as, quote: a.quote, by: 'agent', where: 'session' })
     kick($)
     return toolResult($, res)
   }).catch(() => ({ result: JSON.stringify({ ok: false, error: 'Needs Attention store failed' }) }))

@@ -21,7 +21,7 @@ import { publishSchema, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tool
 import { world } from '../world/active.mjs'
 import { claim, deliver, resync } from './lane.mjs'
 
-const VERSION = '1.7.0'
+const VERSION = '1.8.0'
 const PROTOCOL = '2025-06-18'
 // Renewed well inside the store's lease (AQ_LEASE_MS, 15 s) so the lane stays held, and shown as
 // online in the pane, while the Codex session runs.
@@ -94,7 +94,7 @@ export function callTool(name, args = {}, meta = {}) {
     if (!res.ok && /^not verified/.test(String(res.error)))
       res = { ...res, error: `${res.error} In Codex a passing run closes it only while the Needs Attention hooks are trusted; if it stays open after a passing run, call attention_resolve with withdraw: true.` }
   } else if (name === 'attention_item') {
-    res = run('item-settle', { id: args?.id, lane: l.lane, token: l.token, state: args?.state, filed_as: args?.filed_as, by: 'agent', where: 'session' })
+    res = run('item-settle', { id: args?.id, lane: l.lane, token: l.token, state: args?.state, filed_as: args?.filed_as, quote: args?.quote, by: 'agent', where: 'session' })
   } else if (name === 'attention_status') {
     const b = run('brief', { lane: l.lane, token: l.token })
     res = b.ok ? { ok: true, lane: l.lane, open: b.text || 'No open Needs Attention requests for this lane.' } : { ok: false, lane: l.lane, error: b.error }

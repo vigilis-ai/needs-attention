@@ -91,10 +91,15 @@ export function outcomeOf(r, verdict = null) {
   return opts.some(o => String(o).trim().toLowerCase() === said) ? 'yes-as-is' : 'changed-course'
 }
 
+// A wrap-up card that closed because its items were all settled while it waited. The person decided
+// nothing, so its outcome is withdrawn, with the attr closed_by to tell it from a card nobody needed.
+const itemsSettled = lanes => lanes.some(l => l.outcome === 'settled')
+
 // When the person stopped being waited on. An action's "done" counts once its check has passed,
 // so a fix that failed its check and went back to the person stays open.
 function answeredAt(r, lanes) {
   const closedAt = lanes.map(l => l.outcome_at).filter(Boolean).sort().at(-1) ?? r.updated_at
+  if (itemsSettled(lanes)) return closedAt
   if (r.state === 'withdrawn' || r.state === 'superseded') return r.responded_at ?? closedAt
   if (!r.response) return null
   if (r.kind === 'action' && r.response === 'done' && !lanes.some(l => l.outcome === 'verified')) return null
@@ -141,6 +146,7 @@ export function toRecord(r, lanes, install = installId(), answeredVia = null, fa
   const origin = lanes.find(l => l.lane === r.origin_lane) ?? lanes[0] ?? {}
   const lane = r.origin_lane ?? origin.lane ?? ''
   const session = origin.session && SESSION_RE.test(origin.session) ? origin.session : null
+  const settled = itemsSettled(lanes) ? { closed_by: 'items-settled' } : null
   const origins = linkOrigins(r)
   const record = {
     id: `na-${install}-${r.id}`,
@@ -150,13 +156,13 @@ export function toRecord(r, lanes, install = installId(), answeredVia = null, fa
     lane: label(lane),
     domain: r.domain ?? null,
     kind: r.ask_type ?? ASK_TYPE_OF_KIND[r.kind] ?? null,
-    outcome: outcomeOf(r, facts?.verdict ?? null),
+    outcome: settled ? 'withdrawn' : outcomeOf(r, facts?.verdict ?? null),
     sessionId: session,
     links: ledgerLinks(lanes),
     source: r.source === 'turn-end' ? 'needs-attention/turn-end' : 'needs-attention',
     // Left out when unknown, so records sent before it existed keep their hash and are not resent.
     ...(answeredVia ? { answeredVia } : {}),
-    ...(facts || origins ? { attrs: { ...origins, ...facts } } : {}),
+    ...(facts || origins || settled ? { attrs: { ...origins, ...facts, ...settled } } : {}),
   }
   return record
 }
@@ -212,7 +218,7 @@ export function toBrokerAsk(r, lanes, install = installId()) {
   // recommendation (an option label) is core, and the ledger-only outcome stays off.
   const { domain, outcome, source, answeredVia, attrs: _ledgerAttrs, ...core } = rec
   const { recommendation = null, ...rest } = r.attrs ? JSON.parse(r.attrs) : {}
-  const attrs = { ...rest, source: r.source ?? 'agent', ...(r.domain ? { domain: r.domain } : {}) }
+  const attrs = { ...rest, source: r.source ?? 'agent', ...(r.domain ? { domain: r.domain } : {}), ...(itemsSettled(lanes) ? { closed_by: 'items-settled' } : {}) }
   const brief = r.brief ? JSON.parse(r.brief) : {}
   const full = (r.options ? JSON.parse(r.options) : r.ask_type === 'go-ahead' ? ['Go ahead'] : []).map(oneLine).filter(Boolean)
   const options = fitOptions(full)
@@ -225,7 +231,8 @@ export function toBrokerAsk(r, lanes, install = installId()) {
     recommendation: rec1,
     state: BROKER_STATE[r.state] ?? 'open',
     closedAt: ['resolved', 'withdrawn', 'superseded'].includes(r.state) ? r.updated_at : null,
-    marker: r.marker ?? null,
+    // A broker may require one; a card raised without a position in the conversation has its own.
+    marker: r.marker ?? `c:${r.id}`,
     remote: r.remote ?? null,
     options,
     attrs,
