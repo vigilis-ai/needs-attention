@@ -408,4 +408,38 @@ test('a reply can accept or keep the rest and say otherwise for the items it nam
   assert.deepEqual(answer('b', (x, y) => `keep ${x}, drop ${y}`), ['open', 'dropped', 'open'])
   assert.deepEqual(answer('c', (x, y) => `don’t drop ${x}. drop ${y}`), ['open', 'dropped', 'open'])
   assert.deepEqual(answer('d', (x, y) => `keep all, done ${y}`), ['open', 'done', 'open'])
+  assert.deepEqual(answer('e', (x, y) => `not now, drop ${y}`), ['open', 'dropped', 'open'])
+  assert.deepEqual(answer('f', (x, y) => `drop ${x}, not ${y}`), ['dropped', 'open', 'open'])
+  assert.deepEqual(answer('g', (x, y) => `don't drop ${x}, ${y}`), ['open', 'open', 'open'])
+})
+
+test('an answer still on its way to the session survives a new card for the items it passed over', () => {
+  itemsOn()
+  live('web')
+  const [a, b] = raise(['Update the toolkit', 'Rename the helper']).raised
+  const { id } = aq('wrapup', { lane: 'web', token: 't-web' })
+  aq('respond', { id, rev: 1, response: 'reply', text: `done ${a}` })
+  aq('sync', { lane: 'watcher', token: 't-w', session: 's-w', cwd: '/x' }, QUIET)
+  assert.equal(cards().filter(r => r.id !== id && r.ask.includes(b)).length, 1, 'the item passed over is on a new card')
+  assert.notEqual(card(id).state, 'superseded')
+  const d = aq('pending', { lane: 'web' }).deliveries.find(x => x.id === id)
+  assert.match(d?.message ?? '', /answered the wrap-up/)
+  aq('delivered', { id, lane: 'web', token: 't-web', rev: d.rev })
+  assert.equal(card(id).state, 'resolved')
+})
+
+test('cards another running session will close at the broker do not hide this session\'s own', async () => {
+  itemsOn()
+  live('busy')
+  live('web')
+  const { DatabaseSync } = await import('node:sqlite')
+  const d = new DatabaseSync(db)
+  const add = (id, lane, at) => {
+    d.prepare("INSERT INTO requests (id, kind, title, ask, origin_lane, state, created_at, updated_at) VALUES (?, 'decision', 't', 'a', ?, 'resolved', ?, ?)").run(id, lane, at, at)
+    d.prepare('INSERT INTO broker_sent (request_id, sent_at) VALUES (?, ?)').run(id, at)
+  }
+  for (let i = 0; i < 20; i++) add(`nk-b${i}`, 'busy', '2026-01-01T00:00:00.000Z')
+  add('nk-mine', 'web', '2026-01-02T00:00:00.000Z')
+  d.close()
+  assert.deepEqual(live('web').broker_left, ['nk-mine'])
 })

@@ -560,6 +560,8 @@ function wrapupCard(db, lanes) {
   event(db, id, held[0], 'published', { kind: 'decision', source: 'wrap-up', items: items.length })
   for (const { wrapup_id } of earlier) {
     const old = getReq(db, wrapup_id)
+    // Answered, and the answer still has to reach its session: that closes it.
+    if (old?.response && old.response !== 'defer') continue
     if (old && old.id !== id && !['resolved', 'superseded', 'withdrawn'].includes(old.state) && !db.prepare(`SELECT 1 FROM items WHERE wrapup_id = ? AND state = 'open'`).get(old.id)) {
       db.prepare("UPDATE requests SET state = 'superseded', superseded_by = ?, rev = rev + 1, updated_at = ? WHERE id = ?").run(id, t, old.id)
       event(db, old.id, held[0], 'superseded', { by: id })
@@ -603,14 +605,17 @@ function settleWrapup(db, r, text, via, shown = []) {
   const agree = (i, proposal) => db.prepare('UPDATE items SET accepted = 1, proposal = COALESCE(?, proposal) WHERE id = ?').run(proposal ?? null, i.id)
   const accept = i => { const p = proposed.get(i.id); if (p === 'drop') settle(i, 'dropped'); else if (p) agree(i, p) } // no proposal: nothing to accept
   if (text) {
-    // What the reply says of each item it names. "all but it-1" and "don't drop it-1" keep it.
+    // What the reply says of each item it names. "all but it-1", "don't drop it-1" and
+    // "not it-1" keep it. A "not" ends with its clause: "not now, drop it-1" drops it.
     const left = new Map(items.map(i => [i.id, i]))
     let verb = null, isNot = false
-    for (const w of text.toLowerCase().replace(/’/g, "'").split(/[\s,;:.]+/)) {
+    for (const w of text.toLowerCase().replace(/’/g, "'").match(/[^\s,;:.]+|[,;:.\n]/g) ?? []) {
+      if (/^[,;:.\n]$/.test(w)) { isNot = false; continue }
       if (/^(don't|dont|not|never)$/.test(w)) { isNot = true; continue }
       if (/^(except|but)$/.test(w)) { verb = 'keep'; continue }
       if (/^(accept|drop|dropped|done|finished|do|file|keep)$/.test(w)) { verb = isNot ? 'keep' : w; isNot = false; continue }
       const i = left.get(w)
+      if (i && isNot) verb = 'keep'
       if (!i || !verb) continue
       left.delete(w)
       if (verb === 'accept') accept(i)
@@ -637,8 +642,8 @@ function settleWrapup(db, r, text, via, shown = []) {
 // there: its own, and those of sessions no longer running.
 function brokerLeft(db, lane) {
   return db.prepare(`SELECT r.id, r.origin_lane FROM broker_sent b JOIN requests r ON r.id = b.request_id
-    WHERE r.state IN ('resolved','superseded','withdrawn') AND COALESCE(r.local, 0) = 0 ORDER BY r.updated_at LIMIT 20`).all()
-    .filter(r => r.origin_lane === lane || !laneOwner(db, r.origin_lane)).map(r => r.id)
+    WHERE r.state IN ('resolved','superseded','withdrawn') AND COALESCE(r.local, 0) = 0 ORDER BY r.updated_at`).all()
+    .filter(r => r.origin_lane === lane || !laneOwner(db, r.origin_lane)).slice(0, 20).map(r => r.id)
 }
 
 const commands = {
