@@ -443,3 +443,45 @@ test('cards another running session will close at the broker do not hide this se
   d.close()
   assert.deepEqual(live('web').broker_left, ['nk-mine'])
 })
+
+const BROKER = { AQ_STAND_IN: '1' }
+test('one running session at a time stands in at the broker for the wrap-up cards of ended ones', async () => {
+  itemsOn()
+  const end = async (lane, session = `sess-${lane}`) => {
+    aq('sync', { lane, token: `t-${lane}`, session, cwd: '/w' })
+    aq('items-raise', { lane, token: `t-${lane}`, session, cwd: '/w', raise: ['Step'] })
+    return aq('wrapup', { lane, token: `t-${lane}`, ended: true }).id
+  }
+  const sync = (lane, stand_in = true) => aq('sync', { lane, token: `t-${lane}`, session: `sess-${lane}`, cwd: '/x', ...(stand_in ? { stand_in } : {}) }, BROKER).stand_in
+  const a = await end('old1')
+  assert.equal(aq('sync', { lane: 'one', token: 't-one', session: 'sess-one', cwd: '/x', stand_in: true }, { AQ_STAND_IN: '0' }).stand_in, null, 'only where the broker takes such calls')
+  assert.deepEqual(sync('one', false), [], 'only a session that can reach the broker')
+  assert.deepEqual(sync('one'), [{ id: a, session: 'sess-old1' }])
+  assert.deepEqual(sync('two'), [], 'one at a time')
+  const b = await end('old2')
+  assert.deepEqual(sync('one').map(c => c.id).sort(), [a, b].sort(), 'and it keeps them')
+  assert.deepEqual(sync('one', false), [])
+  assert.equal(sync('two').length, 2, 'when the first can no longer reach the broker, the next takes over')
+  aq('sync', { lane: 'old1', token: 't-new', session: 'sess-old1', cwd: '/w' })
+  assert.deepEqual(sync('two').map(c => c.id), [b], 'a resumed session speaks for itself again')
+  aq('respond', { id: b, rev: 1, response: 'reply', text: 'Accept the proposals', via: 'duet' })
+  assert.deepEqual(sync('two'), [])
+  assert.equal(card(b).state, 'resolved', 'its answer needs nothing from the ended session')
+})
+
+test('the stand-in passes to another session when it stops, and never takes a card kept on this machine', async () => {
+  itemsOn()
+  const { DatabaseSync } = await import('node:sqlite')
+  const write = (sql, ...v) => { const d = new DatabaseSync(db); d.prepare(sql).run(...v); d.close() }
+  aq('sync', { lane: 'old', token: 't-old', session: 'sess-old', cwd: '/w' })
+  aq('items-raise', { lane: 'old', token: 't-old', session: 'sess-old', cwd: '/w', raise: ['Step'] })
+  const { id } = aq('wrapup', { lane: 'old', token: 't-old', ended: true })
+  const sync = lane => aq('sync', { lane, token: `t-${lane}`, session: `sess-${lane}`, cwd: '/x', stand_in: true }, BROKER).stand_in.length
+  assert.deepEqual([sync('one'), sync('two')], [1, 0])
+  write('UPDATE stand_in SET until = ?', new Date(Date.now() - 1000).toISOString())
+  assert.deepEqual([sync('two'), sync('one')], [1, 0])
+  write('UPDATE requests SET local = 1 WHERE id = ?', id)
+  assert.equal(sync('two'), 0)
+  write('UPDATE requests SET local = 0, created_at = ? WHERE id = ?', new Date(Date.now() - 8 * 864e5).toISOString(), id)
+  assert.equal(sync('two'), 0, 'older than a broker keeps an ask')
+})

@@ -105,7 +105,7 @@ An item that blocks work, or carries a date or a risk to customers, becomes a de
 |---|---|---|
 | `world/` | Names the kinds of work a card links to | The same links, read the same way. An item takes its session's links when it names none. A digest carries the links of every item in it, and a filed item links to what it was filed as |
 | `sinks/` | One record per card, sent again as it changes | One record per item, under its own id, sent again as it changes. A wrap-up or digest is a card with its own record; each item names the last one that raised it, so nothing is counted twice |
-| `edges/` | Carries cards to a broker, and answers back | Carries the wrap-up and digest cards, so they can be answered from anywhere. Single items stay on the machine, as counts |
+| `edges/` | Carries cards to a broker, and answers back | Carries the wrap-up and digest cards, so they can be answered from anywhere, also after their session has ended when the broker takes that (`edges/README.md`). Single items stay on the machine, as counts |
 
 An item's record holds labels, ids and times, never its words:
 

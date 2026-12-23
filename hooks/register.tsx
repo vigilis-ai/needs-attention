@@ -27,7 +27,7 @@ import { edge as EDGE } from '../edges/active.mjs'
 import * as diag from './diag.ts'
 import { dismissNote, matchDismiss, parseDismissArgs } from './dismiss.ts'
 import { aq, dlog, insightsCmd, ledger, sendLedger, storeEnv } from './store-client.ts'
-import { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, WAKE_SETTLE_MS, brokerAnswerFits, brokerFailed, brokerListen, brokerOnly, brokerPublish, doctorHint, edgeCall, edgeDiag, edgeOnline, edgeState, goOffline, isNetworkFailure, markerOf, net } from './broker.ts'
+import { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, WAKE_SETTLE_MS, brokerAnswerFits, brokerFailed, brokerListen, brokerStandIn, brokerOnly, brokerPublish, doctorHint, edgeCall, edgeDiag, edgeOnline, edgeState, goOffline, isNetworkFailure, markerOf, net } from './broker.ts'
 export { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, brokerAnswerFits, brokerOnly, doctorHint, isNetworkFailure }
 import type { EdgeHost } from './broker.ts'
 import { checkFreshness, freshness, freshnessNext, newerVersion, staleness, updateCommand } from './freshness.ts'
@@ -708,7 +708,7 @@ async function deliver($: any, d: { id: string; rev: number; marker: string; mes
 
 // What the broker edge needs from this session.
 function edgeHost($: any): EdgeHost {
-  return { lane, requests: lastRequests, left: brokerLeft, busy: isBusy, onDelivered: () => kick($) }
+  return { lane, requests: lastRequests, left: brokerLeft, standIn, busy: isBusy, onDelivered: () => kick($) }
 }
 
 // A card that closed while its reply is being written is held this long.
@@ -717,6 +717,8 @@ let heldSince = 0
 let firstSyncDone = false
 // Cards closed here that the broker still holds open (store: brokerLeft).
 let brokerLeft: string[] = []
+// Cards of ended sessions this session sends and collects answers for (store: standIn).
+let standIn: { id: string; session: string }[] = []
 async function poll($: any) {
   if (!lane) return
   if (isPolling) { trace.count('poll skipped: previous poll still running'); return }
@@ -738,7 +740,8 @@ async function poll($: any) {
     if (every > POLL_MS && t - lastSyncAt < every - 1000) { trace.count('poll quiet (no store read)'); return }
     lastSyncAt = t
     synced = true
-    const s = await aq($, 'sync', { lane, token, started, session: await $.session.id(), cwd, busy: isBusy })
+    const s = await aq($, 'sync', { lane, token, started, session: await $.session.id(), cwd, busy: isBusy,
+      ...(edgeState.server && !net.offlineSince && t >= edgeState.standInQuietUntil ? { stand_in: true } : {}) })
     if (!firstSyncDone) { firstSyncDone = true; trace.startupStep('first queue sync done', null, s.ok ? undefined : `failed: ${String(s.error).slice(0, 80)}`) }
     if (!s.ok) return
     isOwner = !!s.owner
@@ -752,6 +755,8 @@ async function poll($: any) {
     watch = s.watch
     lastRequests = s.requests ?? []
     brokerLeft = Array.isArray(s.broker_left) ? s.broker_left : []
+    edgeState.standIn = Array.isArray(s.stand_in)
+    standIn = s.stand_in ?? []
     if (lastRequests.some(r => r.id === unlisted)) unlisted = ''
     if (isOwner && carryFrom) await carryOver($)
     if (isOwner && typeof s.paused === 'boolean' && s.paused !== paused) {
@@ -772,6 +777,7 @@ async function poll($: any) {
     if (isOwner && edgeState.server && edgeState.install && await edgeOnline($, t)) {
       brokerPublish($, t, edgeHost($)).catch(err => brokerFailed($, t, err, 'publish'))
       void brokerListen($, t, edgeHost($))
+      void brokerStandIn($, t, edgeHost($))
     }
     if (isOwner && (s.overlay?.profile?.ledger === true || (typeof s.overlay?.profile?.ledger === 'string' && s.overlay.profile.ledger))) sendLedger($)
     // A card that closed while the person writes a reply to it stays until they send or cancel, so

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.0 — 2026-12-23
+
+Wrap-up cards of sessions that have ended can be answered through a broker. One running session at a
+time sends them and collects their answers, about once a minute; before, only the session that raised
+a card did, so one raised as its session ended was never sent, and an answer to one waited for a
+resume. A broker opts in with `standIn: true` in its edge (`edges/README.md`); others see no change.
+
 ## 1.8.0 — 2026-12-23
 
 A wrap-up card follows its items. When the last one is settled the card closes by itself, recorded as

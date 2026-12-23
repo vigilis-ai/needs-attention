@@ -21,7 +21,7 @@ import { publishSchema, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tool
 import { world } from '../world/active.mjs'
 import { claim, deliver, resync } from './lane.mjs'
 
-const VERSION = '1.8.0'
+const VERSION = '1.9.0'
 const PROTOCOL = '2025-06-18'
 // Renewed well inside the store's lease (AQ_LEASE_MS, 15 s) so the lane stays held, and shown as
 // online in the pane, while the Codex session runs.

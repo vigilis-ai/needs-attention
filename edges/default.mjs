@@ -9,4 +9,5 @@ export const edge = {
   probeUrl: null,
   limits: null,
   stats: false,
+  standIn: false,
 }

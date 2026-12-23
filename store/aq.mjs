@@ -24,6 +24,7 @@ import { loadOverlay, scopeOf } from './overlay.mjs'
 import { queueInstallId } from './install.mjs'
 import { appendDiag, tailDiag } from './diag.mjs'
 import { world } from '../world/active.mjs'
+import { edge } from '../edges/active.mjs'
 
 const KINDS = ['action', 'decision', 'checkin']
 // Optional labels for reporting how often, and for how long, work waits on a person.
@@ -85,7 +86,7 @@ function enableWal(db, budgetMs = 15000) {
 
 // Bump with every change to the tables or migrations below. A store already at this version (or a
 // newer one, written by a newer copy of the mod) skips the schema check and its write lock.
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 
 // Every session starts a store process every few seconds. node:sqlite has no
 // SQLITE_FCNTL_PERSIST_WAL, so the last connection to close checkpointed the WAL and deleted
@@ -181,6 +182,8 @@ export function open(path = dataPaths().db, { readOnly = false } = {}) {
     // Cards the broker holds open (3), so a card whose session has ended can still
     // be closed there by another session (hooks/broker.ts).
     db.exec('CREATE TABLE IF NOT EXISTS broker_sent (request_id TEXT PRIMARY KEY, sent_at TEXT NOT NULL)')
+    // The one session that stands in at the broker for those that have ended (4), until its lease runs out.
+    db.exec('CREATE TABLE IF NOT EXISTS stand_in (id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL, until TEXT NOT NULL)')
     if (Number(db.prepare('PRAGMA user_version').get().user_version) < SCHEMA_VERSION) db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
   })
   return db
@@ -644,6 +647,37 @@ function brokerLeft(db, lane) {
   return db.prepare(`SELECT r.id, r.origin_lane FROM broker_sent b JOIN requests r ON r.id = b.request_id
     WHERE r.state IN ('resolved','superseded','withdrawn') AND COALESCE(r.local, 0) = 0 ORDER BY r.updated_at`).all()
     .filter(r => r.origin_lane === lane || !laneOwner(db, r.origin_lane)).slice(0, 20).map(r => r.id)
+}
+
+// Wrap-up cards outlive their session, so nobody sends them to the broker or collects their answers.
+// One running session at a time does it for all of them: it asks with every sync (`stand_in`), and
+// gets the cards while it holds the lease. A session that cannot reach the broker stops asking, and
+// the next one to ask takes over. Null: this build's broker does not take such calls (edges/README.md).
+const canStandIn = () => (process.env.AQ_STAND_IN ? process.env.AQ_STAND_IN === '1' : edge.standIn === true)
+const STAND_IN_MS = 120_000
+const STAND_IN_DAYS = 7 // a broker need not keep an ask longer
+function standIn(db, a) {
+  if (!canStandIn()) return null
+  const held = db.prepare('SELECT token, until FROM stand_in WHERE id = 1').get()
+  const isMine = !!held && held.token === a.token
+  const cards = !a.stand_in || !a.token || isPaused(db, a.lane) ? [] : db.prepare(`SELECT r.id, r.origin_lane, l.session FROM requests r
+      JOIN request_lanes l ON l.request_id = r.id AND l.lane = r.origin_lane
+      WHERE r.source = 'wrap-up' AND r.state IN ('awaiting_human','deferred') AND COALESCE(r.local, 0) = 0 AND r.created_at > ? ORDER BY r.created_at DESC`)
+    .all(isoAgo(STAND_IN_DAYS * 864e5)).filter(r => /^[A-Za-z0-9_-]{6,64}$/.test(r.session ?? '') && !laneOwner(db, r.origin_lane)).slice(0, 20)
+  if (!cards.length) {
+    if (isMine) db.prepare('DELETE FROM stand_in WHERE id = 1 AND token = ?').run(a.token)
+    return []
+  }
+  const left = held ? Date.parse(held.until) - Date.now() : 0
+  if (!isMine && left > 0) return []
+  // Renewed only in its second half, so most syncs write nothing.
+  if (!isMine || left < STAND_IN_MS / 2) {
+    const took = db.prepare(`INSERT INTO stand_in (id, token, until) VALUES (1, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET token = excluded.token, until = excluded.until WHERE stand_in.token = excluded.token OR stand_in.until <= ?`)
+      .run(a.token, new Date(Date.now() + STAND_IN_MS).toISOString(), now())
+    if (!took.changes) return []
+  }
+  return cards.map(({ id, session }) => ({ id, session }))
 }
 
 const commands = {
@@ -1251,7 +1285,7 @@ const commands = {
     const items = commands.items(db, { lane: a.lane, cwd: a.cwd }).items.length
     // Read first: the write lock only when some session's items have gone quiet.
     if (list.overlay?.profile?.open_items === true && quietLanes(db).length) tx(db, () => sweepWrapups(db))
-    return { ok: true, ...own, pending: commands.pending(db, a).deliveries, watch, items, broker_left: brokerLeft(db, a.lane), ...list }
+    return { ok: true, ...own, pending: commands.pending(db, a).deliveries, watch, items, broker_left: brokerLeft(db, a.lane), stand_in: standIn(db, a), ...list }
   },
 
   brief(db, a) {
