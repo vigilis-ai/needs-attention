@@ -464,9 +464,24 @@ test('one running session at a time stands in at the broker for the wrap-up card
   assert.equal(sync('two').length, 2, 'when the first can no longer reach the broker, the next takes over')
   aq('sync', { lane: 'old1', token: 't-new', session: 'sess-old1', cwd: '/w' })
   assert.deepEqual(sync('two').map(c => c.id), [b], 'a resumed session speaks for itself again')
+  aq('sync', { lane: 'old1', token: 't-new', session: 'sess-other', cwd: '/w' })
+  assert.equal(sync('two').length, 2, 'a different session under the same name does not')
   aq('respond', { id: b, rev: 1, response: 'reply', text: 'Accept the proposals', via: 'duet' })
-  assert.deepEqual(sync('two'), [])
+  assert.deepEqual(sync('two').map(c => c.id), [a])
   assert.equal(card(b).state, 'resolved', 'its answer needs nothing from the ended session')
+})
+
+test('every card of an ended session is stood in for, however many there are', async () => {
+  itemsOn()
+  live('web')
+  const { DatabaseSync } = await import('node:sqlite')
+  const d = new DatabaseSync(db)
+  for (let i = 0; i < 25; i++) {
+    d.prepare("INSERT INTO requests (id, kind, title, ask, origin_lane, source, state, created_at, updated_at) VALUES (?, 'decision', 't', 'a', ?, 'wrap-up', 'awaiting_human', ?, ?)").run(`nk-${i}`, `old${i}`, new Date().toISOString(), new Date().toISOString())
+    d.prepare('INSERT INTO request_lanes (request_id, lane, session, joined_at) VALUES (?, ?, ?, ?)').run(`nk-${i}`, `old${i}`, `sess-old${i}`, new Date().toISOString())
+  }
+  d.close()
+  assert.equal(aq('sync', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w', stand_in: true }, BROKER).stand_in.length, 25)
 })
 
 test('the stand-in passes to another session when it stops, and never takes a card kept on this machine', async () => {

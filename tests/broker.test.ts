@@ -168,8 +168,8 @@ const orphan = () => card({ id: 'nk-w', source: 'wrap-up', origin_lane: 'ended',
 const standing = { standIn: [{ id: 'nk-w', session: 'sess-ended' }] }
 
 test('a session stands in for an ended one: it sends the card, and applies and acks the answer', async ($, on) => {
-  const cards = [orphan()]
-  const f = fixture(on, { cards, ...standing, answers: [{ answerId: 'ans9', askId: 'na-abcd1234-nk-w', marker: 'c:nk-w', response: 'reply', text: 'Accept the proposals', via: 'duet' }] })
+  const cards = [orphan()], standIn = [...standing.standIn]
+  const f = fixture(on, { cards, standIn, answers: [{ answerId: 'ans9', askId: 'na-abcd1234-nk-w', marker: 'c:nk-w', response: 'reply', text: 'Accept the proposals', via: 'duet' }] })
   await start($, f)
   await f.clock.advance(2000)
   const put = f.http.find(h => h.tool === 'edge_put_ask')
@@ -183,6 +183,21 @@ test('a session stands in for an ended one: it sends the card, and applies and a
   expect(f.http.filter(h => h.tool === 'edge_answers').length).toBe(1)
   for (let i = 0; i < 12; i++) await f.clock.advance(2000)
   expect(f.http.filter(h => h.tool === 'edge_answers').length).toBe(2)
+  // Its closing is sent as a stand-in too.
+  cards.splice(0)
+  standIn.splice(0)
+  f.http.splice(0)
+  await f.clock.advance(2000)
+  await f.clock.advance(2000)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask').map(h => h.args.standIn)).toEqual([true])
+})
+
+test('more ended sessions than one call takes are asked for in several', async ($, on) => {
+  const n = [...Array(25).keys()]
+  const f = fixture(on, { cards: n.map(i => ({ ...orphan(), id: `nk-w${i}` })), standIn: n.map(i => ({ id: `nk-w${i}`, session: `sess-ended-${i}` })) })
+  await start($, f)
+  await f.clock.advance(2000)
+  expect(f.http.filter(h => h.tool === 'edge_answers').map(h => h.args.sessionIds.length)).toEqual([20, 5])
 })
 
 test('a broker that does not take such calls gets none', async ($, on) => {
@@ -202,4 +217,6 @@ test('a session whose own cards it sends does not flag them, and one that cannot
   for (let i = 0; i < 40; i++) await f.clock.advance(2000)
   expect('stand_in' in f.cmds('sync').at(-1)).toBe(false)
   expect(f.http.filter(h => h.tool === 'edge_answers' && h.args.standIn).length).toBe(1)
+  // Its own cards are checked every 20 s all along.
+  expect(f.http.filter(h => h.tool === 'edge_answers' && !h.args.standIn).length >= 4).toBe(true)
 })

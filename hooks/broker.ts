@@ -50,6 +50,9 @@ let lastListen = -Infinity
 let lastResend = -Infinity
 let lastStandIn = -Infinity
 let standingIn = false
+const STAND_IN_SESSIONS = 20 // in one call (edges/README.md)
+// Cards sent as a stand-in, so their closing is sent as one too.
+const stoodInFor = new Set<string>()
 // What the edge last did, for /needs-attention doctor. Times are this session's clock.
 export const edgeDiag = { publishAt: 0, published: 0, listenAt: 0, listens: 0, known: null as string[] | null, answers: 0, delivered: 0, stale: 0, errorAt: 0, error: '' }
 export const noteError = (now: number, err: unknown) => { edgeDiag.errorAt = now; edgeDiag.error = String(err).slice(0, 200); diag.note('broker-error', edgeDiag.error) }
@@ -186,8 +189,9 @@ export async function brokerPublish($: any, now: number, host: EdgeHost) {
   for (const rec of out.records ?? []) {
     const id = [...changed, ...gone].find(i => rec.id.endsWith(`-${i}`))
     try {
-      const isOthers = !!id && (others.has(id) || (!mine.some(r => r.id === id) && !pushed.has(id)))
+      const isOthers = !!id && (others.has(id) || stoodInFor.has(id) || (!mine.some(r => r.id === id) && !pushed.has(id)))
       await edgeCall($, 'edge_put_ask', { ask: rec, ...(isOthers && edgeState.standIn ? { standIn: true } : {}) })
+      if (id && others.has(id)) stoodInFor.add(id)
       edgeDiag.publishAt = now
       edgeDiag.published++
       if (id) { sent.push({ id, state: rec.state }); refused.delete(id) }
@@ -208,7 +212,7 @@ export async function brokerPublish($: any, now: number, host: EdgeHost) {
     if (!id) continue
     const local = mine.find(r => r.id === id)
     if (local) pushed.set(id, stamp(local))
-    else pushed.delete(id)
+    else { pushed.delete(id); stoodInFor.delete(id) }
   }
   if (sent.length) await aq($, 'broker-sent', { sent })
   if (unreachable) throw unreachable
@@ -240,7 +244,7 @@ export async function brokerListen($: any, now: number, host: EdgeHost) {
     listening = false
   }
 }
-// For the wrap-up cards of ended sessions this session stands in for: one call a minute for all of them,
+// For the wrap-up cards of ended sessions this session stands in for: once a minute for all of them,
 // busy or not, since an answer to one settles its items here and needs nothing from the session.
 export async function brokerStandIn($: any, now: number, host: EdgeHost) {
   const cards = host.standIn ?? []
@@ -249,13 +253,19 @@ export async function brokerStandIn($: any, now: number, host: EdgeHost) {
   lastStandIn = now
   standingIn = true
   try {
-    const res = await edgeCall($, 'edge_answers', { sessionIds: [...new Set(cards.map(c => c.session))], standIn: true })
-    if (Array.isArray(res?.known)) for (const c of cards) if (!res.known.includes(`na-${edgeState.install}-${c.id}`)) pushed.delete(c.id)
-    for (const a of res?.answers ?? []) await applyBrokerAnswer($, a, host, true)
+    const sessions = [...new Set(cards.map(c => c.session))]
+    for (let i = 0; i < sessions.length; i += STAND_IN_SESSIONS) {
+      const sessionIds = sessions.slice(i, i + STAND_IN_SESSIONS)
+      const res = await edgeCall($, 'edge_answers', { sessionIds, standIn: true })
+      if (Array.isArray(res?.known)) for (const c of cards) if (sessionIds.includes(c.session) && !res.known.includes(`na-${edgeState.install}-${c.id}`)) pushed.delete(c.id)
+      for (const a of res?.answers ?? []) await applyBrokerAnswer($, a, host, true)
+    }
   } catch (err) {
-    // This session cannot do it: stop asking for a while, so another takes over.
-    if (!isNetworkFailure(err)) edgeState.standInQuietUntil = now + STAND_IN_RETRY_MS
-    brokerFailed($, now, err, 'check for ended sessions')
+    if (isNetworkFailure(err)) return brokerFailed($, now, err, 'check for ended sessions')
+    // This session cannot do it: stop asking for a while, so another takes over. Its own cards go on.
+    edgeState.standInQuietUntil = now + STAND_IN_RETRY_MS
+    noteError(now, err)
+    dlog($, `needs-attention: broker check for ended sessions failed, left to another session: ${String(err).slice(0, 160)}`)
   } finally {
     standingIn = false
   }

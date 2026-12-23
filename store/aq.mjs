@@ -663,7 +663,7 @@ function standIn(db, a) {
   const cards = !a.stand_in || !a.token || isPaused(db, a.lane) ? [] : db.prepare(`SELECT r.id, r.origin_lane, l.session FROM requests r
       JOIN request_lanes l ON l.request_id = r.id AND l.lane = r.origin_lane
       WHERE r.source = 'wrap-up' AND r.state IN ('awaiting_human','deferred') AND COALESCE(r.local, 0) = 0 AND r.created_at > ? ORDER BY r.created_at DESC`)
-    .all(isoAgo(STAND_IN_DAYS * 864e5)).filter(r => /^[A-Za-z0-9_-]{6,64}$/.test(r.session ?? '') && !laneOwner(db, r.origin_lane)).slice(0, 20)
+    .all(isoAgo(STAND_IN_DAYS * 864e5)).filter(r => /^[A-Za-z0-9_-]{6,64}$/.test(r.session ?? '') && laneOwner(db, r.origin_lane)?.session !== r.session)
   if (!cards.length) {
     if (isMine) db.prepare('DELETE FROM stand_in WHERE id = 1 AND token = ?').run(a.token)
     return []

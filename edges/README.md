@@ -20,7 +20,7 @@ An ask the broker refuses is tried again after a minute, then less and less ofte
 A wrap-up card is often raised as its session ends, so nobody is left to send it or collect its answer. When the edge sets `standIn: true`, one running session at a time does both for every such card up to a week old. The broker must then accept:
 
 - `standIn: true` on `edge_put_ask`, `edge_answers` and `edge_ack`: the call is made for a session that has ended, so it says nothing about that session being alive.
-- `edge_answers({ sessionIds, standIn })`: the answers and known asks of up to 20 sessions in one call, once a minute.
+- `edge_answers({ sessionIds, standIn })`: the answers and known asks of up to 20 sessions in one call. Called once a minute, in several calls when there are more.
 
 Without it these cards are answered from the pane only.
 
