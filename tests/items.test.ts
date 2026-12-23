@@ -44,10 +44,12 @@ test('with open_items, an Open line becomes items, the next message brings them 
   expect(w.items.length).toBe(2)
   await $.prompt.submit({ text: 'what is left?', origin: { kind: 'composer' } })
   expect(w.told).toContain('it-0: Update the toolkit')
-  expect(w.calls.some(c => c.cmd === 'items-carried')).toBe(true)
+  expect(w.calls.find(c => c.cmd === 'items-carried')?.args).toMatchObject({ typed: 'what is left?' })
   const r: any = await ($ as any).tool.run({ tool: 'mcp__needs-attention__attention_item', id: 'it-1', state: 'filed', filed_as: 'PROJ-7' })
   expect(JSON.parse(r.result).ok).toBe(true)
   expect(w.calls.find(c => c.cmd === 'item-settle')?.args).toMatchObject({ id: 'it-1', state: 'filed', filed_as: 'PROJ-7', by: 'agent' })
+  await ($ as any).tool.run({ tool: 'mcp__needs-attention__attention_item', id: 'it-0', state: 'dropped', quote: 'drop the toolkit one' })
+  expect(w.calls.filter(c => c.cmd === 'item-settle').at(-1)?.args).toMatchObject({ id: 'it-0', state: 'dropped', quote: 'drop the toolkit one', by: 'agent' })
 })
 
 test('without open_items nothing is kept, given back or registered', async ($, on) => {

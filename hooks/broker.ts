@@ -8,7 +8,7 @@ import * as diag from './diag.ts'
 import { aq, dlog, ledger } from './store-client.ts'
 import { freshness, staleness } from './freshness.ts'
 
-export type EdgeHost = { lane: string; requests: NkRequest[]; busy: boolean; onDelivered: () => void }
+export type EdgeHost = { lane: string; requests: NkRequest[]; left?: string[]; busy: boolean; onDelivered: () => void }
 
 // Set by the sync from the profile and the store; read here and by the doctor.
 export const edgeState = { server: null as string | null, install: '', probeUrl: null as string | null, quietUntil: 0, lastPollAt: 0 }
@@ -130,6 +130,9 @@ export function brokerFailed($: any, now: number, err: unknown, what: string) {
   }
 }
 export const pushed = new Map<string, string>()
+// Cards the broker refused: tried again after a minute, then twice as long each time up to the
+// resend, or at once when they change (a closed card's stamp is '').
+const refused = new Map<string, { stamp: string; until: number; every: number }>()
 // The broker's marker is an optional string: leave it out rather than send null.
 export const withMarker = (m: string | null | undefined) => (m ? { marker: m } : {})
 // $.mcp.call has no timeout of its own. Over a socket that died while the Mac slept, a call hangs
@@ -156,23 +159,47 @@ export async function brokerPublish($: any, now: number, host: EdgeHost) {
   // one that closes meanwhile is still known to have been sent.
   if (now - lastResend > RESEND_MS) { for (const id of pushed.keys()) pushed.set(id, ''); lastResend = now }
   const mine = lastRequests.filter(r => r.origin_lane === lane && !r.local)
-  const stamp = (r: NkRequest) => `${r.rev}:${r.state}`
-  const changed = mine.filter(r => pushed.get(r.id) !== stamp(r)).map(r => r.id)
+  // updated_at: a wrap-up card's list shrinks without a new rev.
+  const stamp = (r: NkRequest) => `${r.rev}:${r.state}:${r.updated_at}`
+  const held = (id: string, s: string) => { const x = refused.get(id); return !!x && x.stamp === s && now < x.until }
+  const changed = mine.filter(r => pushed.get(r.id) !== stamp(r) && !held(r.id, stamp(r))).map(r => r.id)
   // A sync lists open cards only: one that was sent and has since closed drops out of it, so
   // send its final state from the store, once.
-  const gone = [...pushed.keys()].filter(id => !mine.some(r => r.id === id))
+  // So does one the store says the broker still holds open: sent before a reload, or by a session
+  // that has ended since.
+  const gone = [...new Set([...pushed.keys(), ...(host.left ?? [])])].filter(id => !mine.some(r => r.id === id) && !held(id, ''))
   if (!changed.length && !gone.length) return
   const out = await ledger($, 'broker-asks', { lane, ids: [...changed, ...gone] })
+  const sent: { id: string; state: string }[] = []
+  let unreachable: unknown = null
   for (const rec of out.records ?? []) {
-    await edgeCall($, 'edge_put_ask', { ask: rec })
-    edgeDiag.publishAt = now
-    edgeDiag.published++
     const id = [...changed, ...gone].find(i => rec.id.endsWith(`-${i}`))
+    try {
+      await edgeCall($, 'edge_put_ask', { ask: rec })
+      edgeDiag.publishAt = now
+      edgeDiag.published++
+      if (id) { sent.push({ id, state: rec.state }); refused.delete(id) }
+    } catch (err) {
+      // Out of reach: the rest would fail too, and all of it is sent again later. One card the
+      // broker refuses must not hold back the others.
+      if (isNetworkFailure(err)) { unreachable = err; break }
+      noteError(now, err)
+      dlog($, `needs-attention: broker refused ${rec.id}: ${String(err).slice(0, 160)}`)
+      if (id) {
+        const local = mine.find(r => r.id === id)
+        const every = Math.min((refused.get(id)?.every ?? 30_000) * 2, RESEND_MS)
+        refused.set(id, { stamp: local ? stamp(local) : '', until: now + every, every })
+        if (!local && !(host.left ?? []).includes(id)) pushed.set(id, '') // its closing still has to go
+      }
+      continue
+    }
     if (!id) continue
     const local = mine.find(r => r.id === id)
     if (local) pushed.set(id, stamp(local))
     else pushed.delete(id)
   }
+  if (sent.length) await aq($, 'broker-sent', { sent })
+  if (unreachable) throw unreachable
   // An id the store no longer has is not sent again.
   for (const id of gone) if (!(out.records ?? []).some((rec: any) => rec.id.endsWith(`-${id}`))) pushed.delete(id)
 }

@@ -132,3 +132,33 @@ test('doctor says when the network has paused the broker edge', async ($, on) =>
   const r: any = await ($ as any).command.run({ command: 'needs-attention', args: 'doctor' })
   expect(r.text).toMatch(/↻ Network\s+paused/)
 })
+
+test('a card the broker refuses does not hold back the others, and is tried again less and less often', async ($, on) => {
+  const f = fixture(on, { cards: [card({ id: 'nk-bad' }), card()], refuse: ['nk-bad'] })
+  await start($, f)
+  const puts = (id: string) => f.http.filter(h => h.tool === 'edge_put_ask' && h.args.ask.id.endsWith(id)).length
+  expect(puts('nk-b')).toBe(1)
+  expect(f.cmds('broker-sent')).toEqual([{ sent: [{ id: 'nk-b', state: 'open' }] }])
+  expect(f.http.some(h => h.tool === 'edge_answers')).toBe(true)
+  const n = puts('nk-bad')
+  for (let i = 0; i < 20; i++) await f.clock.advance(2000)
+  expect(puts('nk-bad')).toBe(n)
+  for (let i = 0; i < 15; i++) await f.clock.advance(2000)
+  expect(puts('nk-bad')).toBe(n + 1)
+})
+
+test('a wrap-up card whose list shrank is sent again, though its rev is the same', async ($, on) => {
+  const cards = [card({ source: 'wrap-up' })]
+  const f = fixture(on, { cards })
+  await start($, f)
+  cards[0] = card({ source: 'wrap-up', title: 'Fewer', updated_at: '2026-11-20T10:00:05Z' })
+  await f.clock.advance(2000)
+  await f.clock.advance(2000)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask').length).toBe(2)
+})
+
+test('a card another session left open at the broker is closed there', async ($, on) => {
+  const f = fixture(on, { cards: [], left: ['nk-old'] })
+  await start($, f)
+  expect(f.http.find(h => h.tool === 'edge_put_ask')?.args.ask.id).toBe('na-abcd1234-nk-old')
+})

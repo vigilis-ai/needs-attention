@@ -21,7 +21,7 @@ A sink receives a record of each ask: once when its card opens, and again, under
 | `outcome` | yes-as-is, changed-course, deferred, withdrawn, or null |
 | `links` | the world's link kinds (`world/`), ids only |
 | `source` | `needs-attention` or `needs-attention/turn-end` |
-| `answeredVia`, `attrs` | optional: where it was answered, and labels and numbers (verdict, turns before, wait) |
+| `answeredVia`, `attrs` | optional: where it was answered, and labels and numbers (verdict, turns before, wait; `closed_by: items-settled` on a wrap-up card whose items were settled while it waited, sent as withdrawn) |
 
 A record never carries a title, the ask, a reply, or the words after an id in a link. A reader keeps the last record for each id.
 

@@ -68,21 +68,24 @@ export const itemsPrompt =
   'When the session goes quiet or ends, the user gets your proposals on one card. Leave the block out ' +
   'when nothing is left open, and do not put a question for the user there: a question still ends the turn as a question. ' +
   'With each message from the user you get this session\'s open items back: when you finish one, or file it in a tracker, call ' +
-  'attention_item (done, or filed with the id). Never drop an item yourself; the user does.'
+  'attention_item (done, or filed with the id). Never drop an item on your own judgement, or mark it done instead: when the user tells you to drop one, ' +
+  'use state dropped with quote, their exact words. Its result says whether a wrap-up card still waits on the user: say so if one does.'
 export const ITEM_SCHEMA = {
   type: 'object', required: ['id', 'state'],
   properties: {
     id: { type: 'string', description: 'The item, e.g. it-3f2a1c.' },
-    state: { enum: ['done', 'filed'], description: 'done: the work is finished. filed: it is now tracked elsewhere (give filed_as).' },
+    state: { enum: ['done', 'filed', 'dropped'], description: 'done: the work is finished. filed: it is now tracked elsewhere (give filed_as). dropped: the user told you in this session to drop it (give quote).' },
     filed_as: { type: 'string', description: 'filed only: the id it was filed as, e.g. an issue or bead id.' },
+    quote: { type: 'string', description: 'dropped only: the words the user typed that tell you to drop it, copied exactly (two words or more, or the whole message). Checked against what they typed; not kept with the item.' },
   },
 }
 export const ITEM_TOOL_DESCRIPTION =
   "Settle one of this session's open items (raised in an open items block): done when the work is finished, filed when it is now tracked elsewhere. " +
-  'Only the user drops an item; never mark one done that is not.'
+  'Only the user drops an item: use dropped when they told you to, with their words in quote. Never mark one done that is not. ' +
+  'The result says what became of the wrap-up card the item is on (closed, or how many items it still waits on) and how many items this session has open.'
 // The open items given back to the agent with the person's message.
 export const itemsText = (items, lane) => items.length
-  ? `Needs Attention: open items in this session (settle any you finished with attention_item; only the user drops one):\n${items.map(i =>
+  ? `Needs Attention: open items in this session (settle any you finished with attention_item; drop one only when the user says so, quoting them):\n${items.map(i =>
     `- ${i.id}: ${i.text}${i.accepted ? ` (the user agreed: ${i.proposal === 'file' ? 'file it' : 'do it next'}${lane && i.lane !== lane ? `; left by an earlier session in this folder` : ''})` : ''}`).join('\n')}`
   : ''
 

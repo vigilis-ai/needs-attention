@@ -81,11 +81,21 @@ Items outnumber decisions, so a card each would bury the decisions. They would g
 
 **Grooming.** Nobody should have to remember to look:
 
-1. **The agent, each turn.** It gets the list back with the person's message, and marks what that message or its own work settled. The agent may mark an item done or filed. Only the person drops one.
+1. **The agent, each turn.** It gets the list back with the person's message, and marks what that message or its own work settled. The agent may mark an item done or filed. Only the person drops one. When they say so in chat, the agent passes it on with their exact words (`attention_item`, `dropped` with `quote`). The store checks that they typed those words in that session since the item was raised, and records the drop as the person's, given in chat. To check, it keeps what is typed while the session has open items, on this machine only, for at most a day. In Codex this needs the hooks trusted.
 2. **The person, when a session wraps up or goes quiet.** One card for the whole list, never one per item: "4 open items left in web", with the agent's proposal for each (do now, file, drop). One press accepts them all. The agent starts each item with its proposal (Do, File, Drop), so the card needs no extra turn. The card comes when the session ends, or when its items have gone 30 minutes without anything typed and it is not mid-turn. Any running session checks, so a Codex session, or one that crashed, is covered too.
 3. **A digest across sessions.** Items whose session is gone come back as one card per folder, oldest first. Until then the pane and the status line show only a count.
 
-**Answering the card.** "Accept the proposals" drops the items proposed for dropping, and marks the rest agreed. "Keep them all open" changes nothing. A reply settles items one by one: `drop it-1a2b3c, done it-4d5e6f, file it-7a8b9c`. A live session gets the answer and does the agreed items; agreed items of a session that has ended go to the next session in that folder. An item already on a card goes on a new one only once a later turn has touched it again.
+**When its items are settled first.** The card follows its items, in the same step that settles them. While some are open it lists only those, with the right count. When the last one is settled it closes by itself, whoever settled it, for every session on it, deferred or not, and with `open_items` since switched off. Its state is `resolved` and each session's outcome `settled`, with a note of how they ended ("its items were settled: 3 done, 1 filed"). The ledger, which takes a fixed set of outcomes, gets `withdrawn` with the attr `closed_by: items-settled`. `attention_item` answers with what became of the card (closed, or how many items it still waits on) and how many items the session has open, so an agent does not report that nothing is open while a card waits. Each sync also puts right a card that no longer matches its items, as one left by a session still running an older version.
+
+| Order of events | What happens |
+|---|---|
+| The person answers, then the agent settles an item | The answer stands and is delivered; it closes the card |
+| Items are settled, then the person answers the longer list they saw | The answer applies to the items still open, and says which were already settled. `rev` does not change when a list only shrinks, so the answer is not refused |
+| The last item is settled, then the person answers | Refused, saying why. A reply being written keeps its card for up to five minutes, and its words are shown back |
+| The agent changes a proposal while the card waits | Accepting applies the proposal the card showed |
+| An item is settled, then raised again | A new item, which goes on a new card; the closed card stays closed |
+
+**Answering the card.** "Accept the proposals" drops the items proposed for dropping, and marks the rest agreed. "Keep them all open" changes nothing. A reply settles items one by one: `drop it-1a2b3c, done it-4d5e6f, file it-7a8b9c`. A live session gets the answer and does the agreed items; agreed items of a session that has ended go to the next session in that folder. Items a reply passes over stay on the list and come back on a card after another quiet half hour. An item already on a card otherwise goes on a new one only once a later turn has touched it, or, when the person kept it open and nothing has touched it since, after a week.
 
 An item that blocks work, or carries a date or a risk to customers, becomes a decision card straight away.
 
@@ -106,7 +116,7 @@ An item's record holds labels, ids and times, never its words:
 
 That answers: what is still open and for how long, by repo, domain or linked work; how long items take to be seen, and then settled; how many the agent cleared without a person; how many only the digest caught, which measures what the earlier steps miss.
 
-Cards need two additions for the same questions. A replaced card is recorded as withdrawn, the same as one nobody needed, so the record should say which. One set aside should say so while it waits.
+Cards need two additions for the same questions. A replaced card is recorded as withdrawn, the same as one nobody needed, so the record should say which. (A wrap-up card closed because its items were settled already says so.) One set aside should say so while it waits.
 
 A sink or broker that does not know items must keep working: items are sent only to one that declares it takes them.
 

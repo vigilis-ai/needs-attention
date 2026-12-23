@@ -12,7 +12,7 @@ export const card = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 })
 
-export function fixture(on: any, { broker = true, cards = [] as any[], messages = 3, answers = [] as any[], autoCards = true, link = { up: true } } = {}) {
+export function fixture(on: any, { broker = true, cards = [] as any[], messages = 3, answers = [] as any[], autoCards = true, link = { up: true }, refuse = [] as string[], left = [] as string[] } = {}) {
   const clock = mock.clock(on)
   mock.env(on, { AQ_LANE: 'web' })
   const calls: { cmd: string; args: any }[] = []
@@ -40,13 +40,14 @@ export function fixture(on: any, { broker = true, cards = [] as any[], messages 
     // The kit turns a throwing hook into "no implementation", so the timeout comes back as the
     // failed call's text, which edgeCall raises with the same message.
     if (!link.up) return { value: { content: [{ type: 'text', text: 'Task failed: The operation timed out.' }], isError: true } }
+    if (e.tool === 'edge_put_ask' && refuse.some(id => e.args.ask.id.endsWith(id))) return { value: { content: [{ type: 'text', text: '{"error":"marker is required"}' }], isError: true } }
     const body = e.tool === 'edge_answers' ? { answers: answers.splice(0), known: cards.map(c => `na-abcd1234-${c.id}`) } : {}
     return { value: { content: [{ type: 'text', text: JSON.stringify(body) }], isError: false } }
   })
   on('process.run', (_: any, e: any) => {
     const cmd = e.argv[3]
     calls.push({ cmd, args: JSON.parse(e.argv[4]) })
-    const data = cmd === 'sync' ? { ok: true, owner: true, now: '2026-11-20T10:00:01Z', requests: cards, pending: [], watch: [], install: 'abcd1234',
+    const data = cmd === 'sync' ? { ok: true, owner: true, now: '2026-11-20T10:00:01Z', requests: cards, pending: [], watch: [], install: 'abcd1234', broker_left: left,
         overlay: { profile: { auto_cards: autoCards, ...(broker ? { broker: 'Team Broker' } : {}) } } }
       : cmd === 'overlay' ? { ok: true, active: true, text: 'overlay', profile: { version: 1, enabled: true, name: 'Pat', preferences: [], reminders: [], auto_cards: autoCards } }
       : cmd === 'broker-asks' ? { ok: true, records: (calls.at(-1)!.args.ids as string[]).map(id => ({ id: `na-abcd1234-${id}`, state: 'open' })) }

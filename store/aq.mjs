@@ -85,7 +85,7 @@ function enableWal(db, budgetMs = 15000) {
 
 // Bump with every change to the tables or migrations below. A store already at this version (or a
 // newer one, written by a newer copy of the mod) skips the schema check and its write lock.
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 // Every session starts a store process every few seconds. node:sqlite has no
 // SQLITE_FCNTL_PERSIST_WAL, so the last connection to close checkpointed the WAL and deleted
@@ -174,6 +174,13 @@ export function open(path = dataPaths().db, { readOnly = false } = {}) {
     // wrap-up card it went to. accepted: the person agreed to the proposal (do now, or file).
     add('items', 'proposal'); add('items', 'touched_at'); add('items', 'wrapup_id'); add('items', 'wrapped_at')
     add('items', 'accepted', 'INTEGER DEFAULT 0')
+    // What the person typed while the lane had open items (3), so a drop they asked for in chat can be
+    // checked against their own words (item-settle). Local only, like turn_endings: kept for a day,
+    // and only while the lane has open items.
+    db.exec('CREATE TABLE IF NOT EXISTS typed (lane TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL)')
+    // Cards the broker holds open (3), so a card whose session has ended can still
+    // be closed there by another session (hooks/broker.ts).
+    db.exec('CREATE TABLE IF NOT EXISTS broker_sent (request_id TEXT PRIMARY KEY, sent_at TEXT NOT NULL)')
     if (Number(db.prepare('PRAGMA user_version').get().user_version) < SCHEMA_VERSION) db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
   })
   return db
@@ -221,6 +228,8 @@ function recompute(db, id) {
   const lanes = reqLanes(db, id)
   let state
   if (lanes.length > 0 && lanes.every(l => l.outcome === 'withdrawn')) state = 'withdrawn'
+  // A wrap-up card whose items were all settled while it waited: closed without an answer.
+  else if (lanes.some(l => l.outcome === 'settled') && lanes.every(l => l.outcome !== 'open')) state = 'resolved'
   else if (!r.response) state = 'awaiting_human'
   else if (r.response === 'defer') state = 'deferred'
   else if (lanes.every(l => l.outcome !== 'open')) state = 'resolved'
@@ -441,18 +450,95 @@ const PROPOSALS = ['do', 'file', 'drop']
 const proposalOf = p => { const v = String(p ?? '').toLowerCase().replace(/\s*now$/, ''); return PROPOSALS.includes(v) ? v : null }
 const PROPOSAL_TEXT = { do: 'do it now', file: 'file it', drop: 'drop it' }
 const WRAPUP_QUIET_MS = () => Number(process.env.AQ_WRAPUP_QUIET_MS || 30 * 60e3)
-// Items not yet on a wrap-up card, or touched since their last one.
-const UNWRAPPED = "state = 'open' AND (wrapped_at IS NULL OR touched_at > wrapped_at)"
+// How long items the person kept open, on a card now closed, wait before they are listed again.
+const WRAPUP_KEPT_MS = () => Number(process.env.AQ_WRAPUP_KEPT_MS || 7 * 864e5)
+const isoAgo = ms => new Date(Date.now() - ms).toISOString()
+// Items not yet on a wrap-up card, or touched since their last one; and those kept open a week ago
+// that nothing has touched since, so none is lost when its session has ended. An agreed item is
+// not listed again: it goes to the next session in its folder. Takes one parameter, isoAgo(WRAPUP_KEPT_MS()).
+const UNWRAPPED = `state = 'open' AND (wrapped_at IS NULL OR touched_at > wrapped_at OR (wrapped_at < ? AND accepted = 0
+  AND NOT EXISTS (SELECT 1 FROM requests w WHERE w.id = items.wrapup_id AND w.${OPEN})))`
+
+function wrapupTitle(items, held) {
+  const n = items.length === 1 ? '1 open item' : `${items.length} open items`
+  const by = new Set(items.map(i => i.lane)).size
+  return held.length === 1 ? `${n} left in ${held[0]}`
+    : `${n} left in ${basename(items[0].cwd ?? '') || 'this folder'} by ${by} ended session${by === 1 ? '' : 's'}`
+}
+
+// The items a wrap-up card lists, with the proposal it shows for each (null: no proposal). The
+// card's own text is what the person read, so it is what accepting applies: an item's proposal can
+// change afterwards.
+const ITEM_LINE = /^- (it-[0-9a-f]{6}): .*\((?:proposed: (do it now|file it|drop it)|no proposal)\)$/
+const PROPOSAL_OF_TEXT = Object.fromEntries(Object.entries(PROPOSAL_TEXT).map(([k, v]) => [v, k]))
+const listedOn = ask => new Map(String(ask).split('\n').map(l => l.match(ITEM_LINE)).filter(Boolean).map(m => [m[1], PROPOSAL_OF_TEXT[m[2]] ?? null]))
+
+const isWaiting = r => r.state === 'awaiting_human' || r.state === 'deferred'
+const wrapupItems = (db, id) => db.prepare('SELECT * FROM items WHERE wrapup_id = ? ORDER BY raised_at').all(id)
+const countOf = items => ['done', 'filed', 'dropped'].map(s => [items.filter(i => i.state === s).length, s]).filter(([n]) => n).map(([n, s]) => `${n} ${s}`).join(', ')
+
+// Bring a waiting wrap-up card in line with its items: it lists only those still open, and closes
+// once none is. An answered card is left alone: its answer still has to reach the session, and
+// closes it. The list only shrinks, so rev stays: an answer to the longer list still applies to
+// what is left of it, and is not refused because the agent finished something meanwhile.
+// check: only say whether it is out of line, without writing.
+function refreshWrapup(db, id, { check = false } = {}) {
+  const r = id ? getReq(db, id) : null
+  if (!r || r.source !== 'wrap-up' || !isWaiting(r)) return false
+  const items = wrapupItems(db, id)
+  if (!items.length) return false
+  const open = items.filter(i => i.state === 'open')
+  const t = now()
+  if (!open.length) {
+    if (check) return true
+    const note = `its items were settled: ${countOf(items)}`
+    db.prepare('UPDATE requests SET note = ?, rev = rev + 1, updated_at = ? WHERE id = ?').run(note, t, id)
+    db.prepare(`UPDATE request_lanes SET outcome = 'settled', outcome_at = ?, delivery = 'none', ${NO_RECHECK}
+                WHERE request_id = ? AND (outcome = 'open' OR ? = 'deferred')`).run(t, id, r.state)
+    event(db, id, null, 'items_settled', Object.fromEntries(['done', 'filed', 'dropped'].map(s => [s, items.filter(i => i.state === s).length])))
+    recompute(db, id)
+    return true
+  }
+  const keep = new Set(open.map(i => i.id))
+  const ask = r.ask.split('\n').filter(l => { const m = l.match(ITEM_LINE); return !m || keep.has(m[1]) }).join('\n')
+  if (ask === r.ask) return false
+  if (check) return true
+  db.prepare('UPDATE requests SET title = ?, ask = ?, updated_at = ? WHERE id = ?').run(wrapupTitle(open, /by \d+ ended sessions?$/.test(r.title) ? reqLanes(db, id).map(l => l.lane) : [r.origin_lane]), ask, t, id)
+  event(db, id, null, 'items_updated', { open: open.length })
+  return true
+}
+// Waiting cards that no longer match their items: settled by a session still running a version that
+// left the card alone. Read-only; the caller takes the lock when there is one to put right.
+const staleWrapups = db => db.prepare("SELECT id FROM requests WHERE source = 'wrap-up' AND state IN ('awaiting_human','deferred')").all()
+  .map(r => r.id).filter(id => refreshWrapup(db, id, { check: true }))
+
+// What an agent is told of the card an item is on.
+function cardOf(db, id) {
+  const r = id ? getReq(db, id) : null
+  if (!r) return null
+  if (!isWaiting(r)) return { id: r.id, state: ['resolved', 'superseded', 'withdrawn'].includes(r.state) ? 'closed' : 'answered' }
+  return { id: r.id, state: r.state === 'deferred' ? 'deferred' : 'waiting', open: wrapupItems(db, id).filter(i => i.state === 'open').length }
+}
+
+// Whether the person typed these words in this lane since the item was raised: as a run of whole
+// words, ignoring case and punctuation. One word counts only as the whole message.
+const wordsOf = s => String(s ?? '').toLowerCase().normalize('NFKC').replace(/['’]/g, '').split(/[^\p{L}\p{N}]+/u).filter(Boolean)
+function saidHere(db, lane, quote, since) {
+  const q = wordsOf(quote)
+  if (!q.length) return false
+  return db.prepare('SELECT text FROM typed WHERE lane = ? AND at >= ? AND at >= ?').all(lane, since, isoAgo(864e5)).some(({ text }) => {
+    const said = wordsOf(text)
+    return q.length === 1 ? said.length === 1 && said[0] === q[0] : ` ${said.join(' ')} `.includes(` ${q.join(' ')} `)
+  })
+}
 
 // One card for the open items of these lanes, oldest first; null when there are none to show.
 function wrapupCard(db, lanes) {
-  const items = lanes.flatMap(l => db.prepare(`SELECT * FROM items WHERE lane = ? AND ${UNWRAPPED} ORDER BY raised_at`).all(l))
+  const items = lanes.flatMap(l => db.prepare(`SELECT * FROM items WHERE lane = ? AND ${UNWRAPPED} ORDER BY raised_at`).all(l, isoAgo(WRAPUP_KEPT_MS())))
   if (!items.length) return null
   const t = now()
   const held = [...new Set(items.map(i => i.lane))]
-  const folder = basename(items[0].cwd ?? '') || 'this folder'
-  const n = items.length === 1 ? '1 open item' : `${items.length} open items`
-  const title = held.length === 1 ? `${n} left in ${held[0]}` : `${n} left in ${folder} by ${held.length} ended sessions`
+  const title = wrapupTitle(items, held)
   const lines = items.map(i => `- ${i.id}: ${i.text} (${i.proposal ? `proposed: ${PROPOSAL_TEXT[i.proposal]}` : 'no proposal'})`)
   const ask = `${held.length === 1 ? 'The session' : 'These sessions'} left work open:\n${lines.join('\n')}\n` +
     'Accept the proposals, keep them all open, or reply per item, e.g. "drop it-1a2b3c, done it-4d5e6f".'
@@ -461,10 +547,10 @@ function wrapupCard(db, lanes) {
   while (getReq(db, id))
   // Of an earlier wrap-up these lanes still have open, this card takes the place.
   const earlier = db.prepare(`SELECT DISTINCT wrapup_id FROM items WHERE lane IN (${held.map(() => '?').join(',')}) AND state = 'open' AND wrapup_id IS NOT NULL`).all(...held)
-  db.prepare(`INSERT INTO requests (id, kind, title, ask, blocked, continues, defer_consequence, options, origin_lane, domain, ask_type, source, local, state, rev, created_at, updated_at)
-              VALUES (?, 'decision', ?, ?, ?, ?, ?, ?, ?, 'development', 'choice', 'wrap-up', ?, 'awaiting_human', 1, ?, ?)`).run(
+  db.prepare(`INSERT INTO requests (id, kind, title, ask, blocked, continues, defer_consequence, options, origin_lane, domain, ask_type, source, marker, local, state, rev, created_at, updated_at)
+              VALUES (?, 'decision', ?, ?, ?, ?, ?, ?, ?, 'development', 'choice', 'wrap-up', ?, ?, 'awaiting_human', 1, ?, ?)`).run(
     id, title, ask, 'nothing: these are follow-ups, not blockers', 'the items stay on the list until you settle them',
-    'the items stay open', JSON.stringify(['Accept the proposals', 'Keep them all open']), held[0], isPaused(db, held[0]) ? 1 : 0, t, t)
+    'the items stay open', JSON.stringify(['Accept the proposals', 'Keep them all open']), held[0], `c:${id}`, isPaused(db, held[0]) ? 1 : 0, t, t)
   for (const l of held) {
     const row = db.prepare('SELECT session, cwd FROM lanes WHERE lane = ?').get(l)
     db.prepare('INSERT INTO request_lanes (request_id, lane, session, cwd, joined_at, blocked, continues) VALUES (?,?,?,?,?,?,?)')
@@ -477,7 +563,7 @@ function wrapupCard(db, lanes) {
     if (old && old.id !== id && !['resolved', 'superseded', 'withdrawn'].includes(old.state) && !db.prepare(`SELECT 1 FROM items WHERE wrapup_id = ? AND state = 'open'`).get(old.id)) {
       db.prepare("UPDATE requests SET state = 'superseded', superseded_by = ?, rev = rev + 1, updated_at = ? WHERE id = ?").run(id, t, old.id)
       event(db, old.id, held[0], 'superseded', { by: id })
-    }
+    } else if (old && old.id !== id) refreshWrapup(db, old.id) // the items that moved here leave its list
   }
   return id
 }
@@ -486,7 +572,7 @@ function wrapupCard(db, lanes) {
 // a live session its own, ended ones one card per folder (the digest).
 function quietLanes(db) {
   const cutoff = new Date(Date.now() - WRAPUP_QUIET_MS()).toISOString()
-  return db.prepare(`SELECT lane, MAX(cwd) AS cwd, MAX(COALESCE(touched_at, raised_at)) AS at FROM items WHERE ${UNWRAPPED} GROUP BY lane`).all()
+  return db.prepare(`SELECT lane, MAX(cwd) AS cwd, MAX(COALESCE(touched_at, raised_at)) AS at FROM items WHERE ${UNWRAPPED} GROUP BY lane`).all(isoAgo(WRAPUP_KEPT_MS()))
     .filter(q => q.at < cutoff && !laneOwner(db, q.lane)?.busy)
 }
 function sweepWrapups(db) {
@@ -500,36 +586,72 @@ function sweepWrapups(db) {
 
 // The person's answer to a wrap-up card. Accept: proposed drops close, the rest are agreed.
 // Keep: nothing changes. A reply names items: "drop it-1, done it-2, do it-3, file it-4".
-function settleWrapup(db, r, text, via) {
-  const items = db.prepare("SELECT * FROM items WHERE wrapup_id = ? AND state = 'open'").all(r.id)
+// Returns the items it could not apply to, since they were settled meanwhile: those of `shown` (what
+// the person's screen listed) and those the reply names.
+function settleWrapup(db, r, text, via, shown = []) {
+  const all = wrapupItems(db, r.id)
+  const items = all.filter(i => i.state === 'open')
+  const proposed = listedOn(r.ask)
   const t = now()
+  const named = new Set(String(text ?? '').toLowerCase().match(/it-[0-9a-f]{6}/g) ?? [])
+  const late = text ? all.filter(i => i.state !== 'open' && (named.has(i.id) || shown.includes(i.id))).map(i => ({ id: i.id, state: i.state })) : []
   const where = via ?? 'pane'
   const settle = (i, state) => {
     db.prepare("UPDATE items SET state = ?, settled_at = ?, settled_by = 'person', settled_where = ? WHERE id = ?").run(state, t, where, i.id)
     event(db, r.id, i.lane, 'item_settled', { item: i.id, state, by: 'person', where })
   }
   const agree = (i, proposal) => db.prepare('UPDATE items SET accepted = 1, proposal = COALESCE(?, proposal) WHERE id = ?').run(proposal ?? null, i.id)
-  if (text && /^\s*accept/i.test(text)) {
-    // An item with no proposal has nothing to accept: it stays as it was.
-    for (const i of items) if (i.proposal === 'drop') settle(i, 'dropped'); else if (i.proposal) agree(i)
-  } else if (text && !/^\s*keep/i.test(text)) {
-    let verb = null
-    for (const w of text.toLowerCase().split(/[\s,;:.]+/)) {
-      if (/^(drop|dropped|done|finished|do|file|keep)$/.test(w)) { verb = w; continue }
-      const i = items.find(x => x.id === w)
+  const accept = i => { const p = proposed.get(i.id); if (p === 'drop') settle(i, 'dropped'); else if (p) agree(i, p) } // no proposal: nothing to accept
+  if (text) {
+    // What the reply says of each item it names. "all but it-1" and "don't drop it-1" keep it.
+    const left = new Map(items.map(i => [i.id, i]))
+    let verb = null, isNot = false
+    for (const w of text.toLowerCase().replace(/’/g, "'").split(/[\s,;:.]+/)) {
+      if (/^(don't|dont|not|never)$/.test(w)) { isNot = true; continue }
+      if (/^(except|but)$/.test(w)) { verb = 'keep'; continue }
+      if (/^(accept|drop|dropped|done|finished|do|file|keep)$/.test(w)) { verb = isNot ? 'keep' : w; isNot = false; continue }
+      const i = left.get(w)
       if (!i || !verb) continue
-      if (verb.startsWith('drop')) settle(i, 'dropped')
+      left.delete(w)
+      if (verb === 'accept') accept(i)
+      else if (verb.startsWith('drop')) settle(i, 'dropped')
       else if (verb === 'done' || verb === 'finished') settle(i, 'done')
       else if (verb === 'do' || verb === 'file') agree(i, verb)
     }
+    // The rest: accepted or kept when the reply opens by saying so of all of them. Otherwise it
+    // passed over them: they stay on the list, and come back on a card once quiet again.
+    if (/^\s*accept\b(?!\s+it-)/i.test(text)) for (const i of left.values()) accept(i)
+    else if (!/^\s*keep\b(?!\s+it-)/i.test(text))
+      for (const id of left.keys()) db.prepare('UPDATE items SET wrapped_at = NULL, touched_at = ? WHERE id = ?').run(t, id)
   }
-  // An ended session cannot take the answer: its part of the card closes now.
+  // An ended session cannot take the answer: its part of the card closes now. A deferral answers
+  // nothing: the card stays open, with nothing to deliver.
   for (const l of reqLanes(db, r.id))
     if (l.outcome === 'open' && !laneOwner(db, l.lane))
-      db.prepare(`UPDATE request_lanes SET outcome = 'acknowledged', outcome_at = ?, delivery = 'none' WHERE request_id = ? AND lane = ?`).run(t, r.id, l.lane)
+      if (text) db.prepare(`UPDATE request_lanes SET outcome = 'acknowledged', outcome_at = ?, delivery = 'none' WHERE request_id = ? AND lane = ?`).run(t, r.id, l.lane)
+      else db.prepare(`UPDATE request_lanes SET delivery = 'none' WHERE request_id = ? AND lane = ?`).run(r.id, l.lane)
+  return late
+}
+
+// Cards that have closed here while the broker still holds them open, for this session to close
+// there: its own, and those of sessions no longer running.
+function brokerLeft(db, lane) {
+  return db.prepare(`SELECT r.id, r.origin_lane FROM broker_sent b JOIN requests r ON r.id = b.request_id
+    WHERE r.state IN ('resolved','superseded','withdrawn') AND COALESCE(r.local, 0) = 0 ORDER BY r.updated_at LIMIT 20`).all()
+    .filter(r => r.origin_lane === lane || !laneOwner(db, r.origin_lane)).map(r => r.id)
 }
 
 const commands = {
+  // The broker took these cards (hooks/broker.ts): remember the ones it now holds open.
+  'broker-sent'(db, a) {
+    return tx(db, () => {
+      const put = db.prepare('INSERT INTO broker_sent (request_id, sent_at) VALUES (?,?) ON CONFLICT(request_id) DO UPDATE SET sent_at = excluded.sent_at')
+      const ended = db.prepare('DELETE FROM broker_sent WHERE request_id = ?')
+      const sent = Array.isArray(a.sent) ? a.sent : []
+      for (const s of sent) if (['closed', 'withdrawn'].includes(s.state)) ended.run(String(s.id)); else put.run(String(s.id), now())
+      return { ok: true, saved: sent.length }
+    })
+  },
   // Normal `claude` launches have no AQ_LANE. A conversation keeps its lane on
   // resume; distinct conversations in the same project must never share one.
   identify(db, a) {
@@ -691,8 +813,9 @@ const commands = {
       if (['resolved', 'superseded', 'withdrawn'].includes(r.state)) return { ok: false, error: 'stale', detail: `card is already ${r.state}` }
       const t = now()
       db.prepare("UPDATE requests SET note = ?, rev = rev + 1, updated_at = ? WHERE id = ?").run(a.note ?? 'dismissed: session gone', t, r.id)
+      // A deferred card's lanes too, whatever they hold: 1.7.0 closed those of ended sessions on a deferral.
       db.prepare(`UPDATE request_lanes SET outcome = 'withdrawn', outcome_at = ?, delivery = 'none', ${NO_RECHECK}
-                  WHERE request_id = ? AND outcome = 'open'`).run(t, r.id)
+                  WHERE request_id = ? AND (outcome = 'open' OR ? = 'deferred')`).run(t, r.id, r.state)
       event(db, r.id, null, 'dismissed', {})
       return { ok: true, id: r.id, state: recompute(db, r.id) }
     })
@@ -719,9 +842,11 @@ const commands = {
       const r = getReq(db, a.id)
       if (!r) return { ok: false, error: 'unknown' }
       if (r.kind === 'approval') return disabledApproval()
-      const answerable = r.state === 'awaiting_human' || r.state === 'deferred'
+      const answerable = isWaiting(r)
+      if (!answerable && r.source === 'wrap-up' && reqLanes(db, r.id).some(l => l.outcome === 'settled'))
+        return { ok: false, error: 'stale', closed: true, detail: `the card closed by itself: ${r.note}` }
       if (!answerable || r.rev !== a.rev)
-        return { ok: false, error: 'stale', detail: `card is ${r.state} at rev ${r.rev}; you answered rev ${a.rev}` }
+        return { ok: false, error: 'stale', ...(answerable ? {} : { closed: true }), detail: `card is ${r.state} at rev ${r.rev}; you answered rev ${a.rev}` }
       if (!RESPONSES[r.kind].includes(a.response))
         return { ok: false, error: `a ${r.kind} request takes ${RESPONSES[r.kind].join('/')}` }
       if (a.response === 'reply' && !a.text) return { ok: false, error: 'a reply needs text' }
@@ -735,8 +860,8 @@ const commands = {
       // Where the answer was given (pane, or the broker's channel such as duet): a label, never text.
       const via = typeof a.via === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(a.via) ? a.via : null
       event(db, r.id, null, 'responded', { response: a.response, rev, ...(via ? { via } : {}) })
-      if (r.source === 'wrap-up') settleWrapup(db, r, a.response === 'reply' ? a.text : null, via)
-      return { ok: true, id: r.id, rev, state: recompute(db, r.id) }
+      const late = r.source === 'wrap-up' ? settleWrapup(db, r, a.response === 'reply' ? a.text : null, via, Array.isArray(a.shown) ? a.shown : []) : []
+      return { ok: true, id: r.id, rev, state: recompute(db, r.id), ...(late.length ? { already_settled: late } : {}) }
     })
   },
 
@@ -895,19 +1020,30 @@ const commands = {
       .all(a.cwd, a.lane ?? '').filter(i => !laneOwner(db, i.lane))
     return { ok: true, items: [...rows, ...adopted] }
   },
-  // The agent was given its open items again (with the person's message).
+  // The agent was given its open items again, with the person's message (typed): kept so a drop it
+  // asks for can be checked.
   'items-carried'(db, a) {
     return tx(db, () => {
       if (ownershipProblem(db, a.lane, a.token)) return { ok: false, error: 'not the lane owner' }
-      const r = db.prepare("UPDATE items SET turns_carried = turns_carried + 1, touched_at = ? WHERE lane = ? AND state = 'open'").run(now(), a.lane)
+      const t = now()
+      const r = db.prepare("UPDATE items SET turns_carried = turns_carried + 1, touched_at = ? WHERE lane = ? AND state = 'open'").run(t, a.lane)
+      db.prepare('DELETE FROM typed WHERE at < ?').run(isoAgo(864e5))
+      if (typeof a.typed === 'string' && a.typed.trim() && !SECRET_PATTERNS.some(p => p.test(a.typed)))
+        db.prepare('INSERT INTO typed (lane, at, text) VALUES (?,?,?)').run(a.lane, t, a.typed.slice(0, 4000))
       return { ok: true, carried: r.changes }
     })
   },
   // The agent marks an item done or filed (with what it was filed as); the person may also drop it.
+  // A drop the person asked for in chat comes through the agent with their words (quote), and is
+  // recorded as theirs only when they typed them in this session since the item was raised.
+  // The wrap-up card the item is on follows in the same transaction; the answer says what became of it.
   'item-settle'(db, a) {
     const BY = { agent: ['done', 'filed'], person: ['done', 'dropped'] }
     const by = a.by === 'person' ? 'person' : 'agent'
-    if (!BY[by].includes(a.state)) return { ok: false, error: `the ${by} settles an item as ${BY[by].join(' or ')}` }
+    const relayed = by === 'agent' && a.state === 'dropped' && !!String(a.quote ?? '').trim()
+    if (by === 'agent' && a.state === 'dropped' && !relayed)
+      return { ok: false, error: 'only the user drops an item: if they told you to in this session, pass quote with their exact words; otherwise leave it open' }
+    if (!relayed && !BY[by].includes(a.state)) return { ok: false, error: `the ${by} settles an item as ${BY[by].join(' or ')}` }
     if (a.state === 'filed' && !String(a.filed_as ?? '').trim()) return { ok: false, error: 'filed needs filed_as: the id it was filed as' }
     return tx(db, () => {
       if (by === 'agent') {
@@ -920,12 +1056,25 @@ const commands = {
       const mine = it && (it.lane === a.lane || (it.accepted && !laneOwner(db, it.lane) &&
         it.cwd === db.prepare('SELECT cwd FROM lanes WHERE lane = ?').get(a.lane)?.cwd))
       if (!it || (by === 'agent' && !mine)) return { ok: false, error: `no item ${a.id} in this session` }
-      if (it.state !== 'open') return { ok: true, already: true, state: it.state }
-      const where = typeof a.where === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(a.where) ? a.where : by === 'agent' ? 'session' : 'pane'
+      const told = () => {
+        const card = cardOf(db, it.wrapup_id)
+        const left = db.prepare("SELECT COUNT(*) AS n FROM items WHERE lane = ? AND state = 'open'").get(by === 'agent' ? a.lane : it.lane).n
+        return { ...(card ? { card } : {}), open_items: left }
+      }
+      if (it.state !== 'open') {
+        refreshWrapup(db, it.wrapup_id)
+        return { ok: true, already: true, id: it.id, state: it.state, ...told() }
+      }
+      if (relayed && !saidHere(db, a.lane, a.quote, it.raised_at))
+        return { ok: false, error: 'not dropped: the user did not type those words in this session since the item was raised. Quote their message exactly (two words or more, or all of it), or leave the item open and ask them' }
+      const where = relayed ? 'chat' : typeof a.where === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(a.where) ? a.where : by === 'agent' ? 'session' : 'pane'
       db.prepare('UPDATE items SET state = ?, settled_at = ?, settled_by = ?, settled_where = ?, filed_as = ? WHERE id = ?')
-        .run(a.state, now(), by, where, a.state === 'filed' ? String(a.filed_as).trim().slice(0, 80) : null, it.id)
-      event(db, null, it.lane, 'item_settled', { item: it.id, state: a.state, by, where })
-      return { ok: true, id: it.id, state: a.state }
+        .run(a.state, now(), relayed ? 'person' : by, where, a.state === 'filed' ? String(a.filed_as).trim().slice(0, 80) : null, it.id)
+      event(db, null, it.lane, 'item_settled', { item: it.id, state: a.state, by: relayed ? 'person' : by, where, ...(relayed ? { relayed_by: 'agent' } : {}) })
+      refreshWrapup(db, it.wrapup_id)
+      const cwd = db.prepare('SELECT cwd FROM lanes WHERE lane = ?').get(a.lane ?? it.lane)?.cwd
+      if (!commands.items(db, { lane: a.lane ?? it.lane, cwd }).items.length) db.prepare('DELETE FROM typed WHERE lane = ?').run(a.lane ?? it.lane)
+      return { ok: true, id: it.id, state: a.state, ...told() }
     })
   },
 
@@ -1089,13 +1238,15 @@ const commands = {
       if (Math.random() < 0.01) pruneEvents(db)
       return { owner: true, took_over: tookOver, requeued }
     })
+    // Whatever the profile says now: a card left waiting on settled items is put right.
+    if (staleWrapups(db).length) tx(db, () => { for (const id of staleWrapups(db)) refreshWrapup(db, id) })
     const list = { ...commands.list(db, {}), overlay: loadOverlay(), install: queueInstallId(db), paused: isPaused(db, a.lane) }
     if (!own.owner) return { ok: true, ...own, pending: [], watch: [], ...list }
     const watch = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND ${WATCHABLE}`).all(a.lane).map(r => ({ id: r.id, verify_command: r.verify_command }))
     const items = commands.items(db, { lane: a.lane, cwd: a.cwd }).items.length
     // Read first: the write lock only when some session's items have gone quiet.
     if (list.overlay?.profile?.open_items === true && quietLanes(db).length) tx(db, () => sweepWrapups(db))
-    return { ok: true, ...own, pending: commands.pending(db, a).deliveries, watch, items, ...list }
+    return { ok: true, ...own, pending: commands.pending(db, a).deliveries, watch, items, broker_left: brokerLeft(db, a.lane), ...list }
   },
 
   brief(db, a) {

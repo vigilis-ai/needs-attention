@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.8.0 — 2026-12-22
+
+A wrap-up card follows its items. When the last one is settled the card closes by itself, recorded as
+closed because its items were settled; until then it lists only what is still open. Before, it stayed
+"AWAITING YOU" with the old list. Cards already stuck this way are put right at the next sync.
+`attention_item` now says what became of the card and how many items are still open.
+
+You can drop an item by telling the agent. It passes on your exact words, which are checked against
+what you typed in that session, and the drop is recorded as yours. For that check, what you type while
+a session has open items is kept on this machine for up to a day.
+
+Also fixed:
+
+- Replies to a wrap-up card such as "keep it-1, drop it-2", "accept all but it-3" and "don't drop it-3"
+  are read as written.
+- Accepting a wrap-up card applies the proposals it showed, not ones the agent changed since.
+- Items a reply passes over come back on a card. Items you kept open come back after a week if nothing
+  has touched them.
+- A deferred wrap-up card whose sessions have ended can be dismissed.
+- A reply you are writing is no longer lost when its card closes meanwhile.
+- A broker that requires a marker accepts wrap-up cards. One card a broker refuses no longer holds back
+  the session's others, and a card that closes after its session ended is closed at the broker too.
+
 ## 1.7.0 — 2026-12-22
 
 The end of a turn is easier to read. A question now ends with **Decision needed** and numbered
