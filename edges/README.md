@@ -8,7 +8,7 @@ A broker lets a person answer a session's asks from somewhere other than that se
 
 | Tool | Does |
 |---|---|
-| `edge_put_ask({ ask })` | Create or update an ask, by its `id`. Sent when an ask opens or changes, and every open ask again every ten minutes. |
+| `edge_put_ask({ ask })` | Create or update an ask, by its `id`. Sent when an ask opens or changes, and every open ask again every ten minutes. An update may change `lane` and `sessionId`: the card went to the copy of its conversation (sent to the background, or branched), which now sends it and asks for its answers under its own session id. |
 | `edge_moved_on({ sessionId, marker })` | The person typed into the session. Its open end-of-turn asks (`attrs.source = turn-end`) whose marker differs are closed as moved on; later answers to them are refused. |
 | `edge_answers({ sessionId, marker })` | Returns at once: `{ answers: [{ answerId, askId, marker, response, text, via }], known: [askId…] }`, `known` being this session's asks the broker holds (an ask it does not know is sent again). |
 | `edge_ack({ answerId, result, marker })` | `result` is `delivered` (applied in the session) or `stale` (refused: the ask was no longer open there). |

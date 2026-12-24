@@ -14,7 +14,36 @@ export type EdgeHost = { lane: string; requests: NkRequest[]; left?: string[]; s
 export const edgeState = { server: null as string | null, install: '', probeUrl: null as string | null, quietUntil: 0, lastPollAt: 0,
   // Whether this broker takes calls for sessions that have ended (edges/README.md), as the sync says;
   // and until when this session leaves them to another, after a call that failed.
-  standIn: false, standInQuietUntil: 0 }
+  standIn: false, standInQuietUntil: 0,
+  // This process has no session: its conversation was sent to the background and goes on in a copy,
+  // while it runs on, keeping its lane. Its calls to the host fail (NO_SESSION), so it leaves the
+  // broker alone and says so with each sync (parked), and the store hands its cards to the copy.
+  noSession: false }
+// How the host refuses a call from such a process, and how often it tries again in case it has one again.
+export const NO_SESSION = /no session is bound in this process/
+export const isNoSession = (err: unknown) => NO_SESSION.test(String((err as any)?.message ?? err))
+export const NO_SESSION_RETRY_MS = 600_000
+// One refusal is not enough to give the cards away: it has to be refused again this long after the
+// first, with nothing having worked in between, in case a session is refused while it is starting.
+export const NO_SESSION_CONFIRM_MS = 45_000
+let refusedSince: number | null = null
+// A call the host refused for want of a session. The first is an ordinary failure, tried again in a
+// minute; once confirmed, said once and not at every try.
+export function noSession($: any, now: number) {
+  refusedSince ??= now
+  if (!edgeState.noSession && now - refusedSince < NO_SESSION_CONFIRM_MS) {
+    edgeState.quietUntil = Math.max(edgeState.quietUntil, now + 60_000)
+    return
+  }
+  if (!edgeState.noSession) dlog($, 'needs-attention: this process has no session (its conversation goes on in another one); its cards are left to that session, and the broker is tried again every 10 min')
+  edgeState.noSession = true
+  edgeState.quietUntil = Math.max(edgeState.quietUntil, now + NO_SESSION_RETRY_MS)
+}
+// A call to the host went through: this process has a session.
+export function hasSession() {
+  refusedSince = null
+  edgeState.noSession = false
+}
 
 // The broker's marker for this conversation's position: its message count.
 export async function markerOf($: any): Promise<string | undefined> {
@@ -130,8 +159,10 @@ export function doctorHint(now: number): string | null {
   return null
 }
 
-// A broker call failed: hold every call while the network is out, else back off 60 s.
+// A broker call failed: hold every call while the network is out, else back off 60 s. A process
+// with no session is not an error of the broker's: it stands down.
 export function brokerFailed($: any, now: number, err: unknown, what: string) {
+  if (isNoSession(err)) return noSession($, now)
   noteError(now, err)
   if (isNetworkFailure(err)) goOffline($, now, `${what}: ${String((err as any)?.message ?? err).slice(0, 80)}`)
   else {
@@ -157,6 +188,7 @@ export async function edgeCall($: any, tool: string, args: Record<string, unknow
   const r: any = await trace.timed<any>(`broker: ${tool}`, () => Promise.race([$.mcp.call(edgeState.server!, tool, args), timeout]))
   const text = (r?.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('')
   if (r?.isError) throw new Error(`${tool}: ${text.slice(0, 200)}`)
+  hasSession()
   return text ? JSON.parse(text) : {}
 }
 // After a sync: send this lane's asks whose state changed since they were last sent. The broker
@@ -198,7 +230,7 @@ export async function brokerPublish($: any, now: number, host: EdgeHost) {
     } catch (err) {
       // Out of reach: the rest would fail too, and all of it is sent again later. One card the
       // broker refuses must not hold back the others.
-      if (isNetworkFailure(err)) { unreachable = err; break }
+      if (isNetworkFailure(err) || isNoSession(err)) { unreachable = err; break }
       noteError(now, err)
       dlog($, `needs-attention: broker refused ${rec.id}: ${String(err).slice(0, 160)}`)
       if (id) {
@@ -261,7 +293,7 @@ export async function brokerStandIn($: any, now: number, host: EdgeHost) {
       for (const a of res?.answers ?? []) await applyBrokerAnswer($, a, host, true)
     }
   } catch (err) {
-    if (isNetworkFailure(err)) return brokerFailed($, now, err, 'check for ended sessions')
+    if (isNetworkFailure(err) || isNoSession(err)) return brokerFailed($, now, err, 'check for ended sessions')
     // This session cannot do it: stop asking for a while, so another takes over. Its own cards go on.
     edgeState.standInQuietUntil = now + STAND_IN_RETRY_MS
     noteError(now, err)

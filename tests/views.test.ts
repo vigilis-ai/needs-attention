@@ -340,3 +340,39 @@ test('a card that closed under an abandoned reply is let go after five minutes',
   await f.clock.advance(2000)
   expect(await ui.find({ type: 'Input', key: 'input-one' })).toBeUndefined()
 })
+
+test('Reply moves the keyboard to the reply field, and says what to do when the keyboard is elsewhere', async ($, on) => {
+  const f = fixture(on), moves: any[] = []
+  // The engine's part: ui.focus is an event, heard for this plugin's elements by naming it.
+  let answer = (): { deny?: string } => ({})
+  let paneHasKeys = false
+  on('ui.focus', { plugin: 'needs-attention' }, (_: any, e: any) => { moves.push(e); return answer() })
+  on('ui.panes', () => ({ value: [{ id: 'needs-attention', title: 'Needs Attention', isShown: true, isFocused: paneHasKeys, isPlaced: true }] }))
+  const ui = await mount($, f)
+  expect(await ui.find({ type: 'Input', key: 'input-own' })).toBeUndefined()
+  // The pane holds the keys already after a click on Reply: autoFocus alone leaves the ring on the button.
+  await ui.press({ key: 'reply-own' })
+  expect((await ui.find({ type: 'Input', key: 'input-own' }))?.props.autoFocus).toBe(true)
+  expect(f.opens.at(-1).focus).toBe(true)
+  expect(moves.map(m => [m.requestId, m.element, m.origin?.kind])).toEqual([['needs-attention', 'input-own', 'plugin']])
+  expect(await ui.find({ type: 'Text', text: /Type the reply, Enter sends/ })).toBeDefined()
+  // A second press closes the field and moves nothing.
+  await ui.press({ key: 'reply-own' })
+  expect(await ui.find({ type: 'Input', key: 'input-own' })).toBeUndefined()
+  expect(moves.length).toBe(1)
+  // Text in the prompt keeps the keyboard there: the field opens and the pane says how to reach it.
+  answer = () => ({ deny: 'the site holds no keyboard' })
+  await ui.press({ key: 'reply-shared' })
+  expect(await ui.find({ type: 'Input', key: 'input-shared' })).toBeDefined()
+  expect(moves.length).toBe(2)
+  expect(await ui.find({ type: 'Text', text: /Type the reply, Enter sends/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /click the reply field or press ctrl\+x tab, then type/ })).toBeDefined()
+  // A move that came first (the field's own autoFocus as the keys arrived) refuses once: asked again while the pane holds the keys.
+  moves.length = 0
+  paneHasKeys = true
+  answer = () => (moves.length === 1 ? { deny: 'another move came first' } : {})
+  await ui.press({ key: 'reply-own' })
+  expect(moves.map(m => m.element)).toEqual(['input-own', 'input-own'])
+  expect(await ui.find({ type: 'Text', text: /Type the reply, Enter sends/ })).toBeDefined()
+  await ui.unmount()
+})

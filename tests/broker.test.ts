@@ -186,6 +186,36 @@ test('the session a wrap-up card left stops sending it, and does not send it as 
   expect(f.http.filter(h => h.tool === 'edge_put_ask').length).toBe(1)
 })
 
+// The original of a conversation sent to the background runs on with no session: the host refuses its
+// calls. It leaves the broker alone, says so with each sync, and the store hands its cards to the copy.
+test('a process left without a session stands down: it says so at each sync, offers no stand-in, and tries the broker again only every ten minutes', async ($, on) => {
+  const session = { bound: false }
+  const f = fixture(on, { cards: [card()], session, standIn: [] })
+  await start($, f)
+  const calls = () => f.http.length
+  // The send and the first check, started together, both refused: an ordinary failure so far, in
+  // case a session is refused while it is starting. Refused again a minute later, it stands down.
+  expect(f.http.map(h => h.tool).sort()).toEqual(['edge_answers', 'edge_put_ask'])
+  await f.clock.advance(50_000)
+  expect(f.cmds('sync').some(a => a.parked)).toBe(false)
+  await f.clock.advance(20_000)
+  const confirmed = calls()
+  expect(confirmed).toBeGreaterThan(2)
+  await f.clock.advance(500_000)
+  expect(calls()).toBe(confirmed)
+  const later = f.cmds('sync').slice(-3)
+  expect(later.every(a => a.parked === true && a.stand_in === undefined)).toBe(true)
+  await f.clock.advance(120_000)
+  expect(calls()).toBeGreaterThan(confirmed)
+  // It has a session again: the next call goes through, and it is itself again.
+  session.bound = true
+  await f.clock.advance(602_000)
+  expect(calls()).toBeGreaterThan(2)
+  await f.clock.advance(4000)
+  expect(f.cmds('sync').at(-1).parked).toBeUndefined()
+  expect(f.cmds('sync').at(-1).stand_in).toBe(true)
+})
+
 test('a card another session left open at the broker is closed there', async ($, on) => {
   const f = fixture(on, { cards: [], left: ['nk-old'] })
   await start($, f)

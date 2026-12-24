@@ -5,7 +5,7 @@ import { expect, mock, test } from 'claude-code/testing'
 
 type Call = { cmd: string; args: any }
 
-function harness(on: any, opts: { dropSubmits?: number; failAcks?: number; alreadyInConversation?: boolean; legacyInConversation?: boolean }) {
+function harness(on: any, opts: { dropSubmits?: number; dropAs?: string; failAcks?: number; alreadyInConversation?: boolean; legacyInConversation?: boolean }) {
   const D = { id: 'nk-t1', rev: 2, marker: '[needs-attention nk-t1 rev 2]', kind: 'action', response: 'done', message: '[needs-attention nk-t1 rev 2] the user selected DONE — RECHECK.' }
   const calls: Call[] = []
   const submits: string[] = []
@@ -34,7 +34,7 @@ function harness(on: any, opts: { dropSubmits?: number; failAcks?: number; alrea
     submits.push(e.text)
     if (dropSubmits > 0) {
       dropSubmits -= 1
-      return { drop: 'simulated submission failure' }
+      return { drop: opts.dropAs ?? 'simulated submission failure' }
     }
     conversation.push(e.text)
     return { text: e.text }
@@ -97,4 +97,26 @@ test('every store call that acts for the lane carries the session token', async 
   const acting = h.calls.filter(c => ['sync', 'delivered'].includes(c.cmd))
   expect(acting.length > 0).toBe(true)
   expect(acting.every(c => typeof c.args.token === 'string' && c.args.token.length > 10)).toBe(true)
+})
+
+// The original of a conversation sent to the background has no session: an answer cannot enter it.
+// It says so at the next sync (parked), so the store gives the card to the copy; with a session again,
+// it stops saying so.
+test('a delivery refused for want of a session is reported to the store, until one succeeds', async ($, on) => {
+  const clock = mock.clock(on)
+  const h = harness(on, { dropSubmits: 30, dropAs: 'not available in this mode: no session is bound in this process' })
+  on('ui.log', () => ({ value: undefined }))
+  const parked = () => h.calls.filter(c => c.cmd === 'sync').map(c => c.args.parked === true)
+  // Refused once is not enough; refused for most of a minute is.
+  await start($, clock, 10)
+  expect(parked().some(Boolean)).toBe(false)
+  for (let i = 0; i < 18; i++) await clock.advance(2000)
+  expect(parked().at(-1)).toBe(true)
+  // The doctor says so, broker or none.
+  const r: any = await ($ as any).command.run({ command: 'needs-attention', args: 'doctor' })
+  expect(r.text).toContain('No session')
+  for (let i = 0; i < 6; i++) await clock.advance(2000)
+  expect(h.isAcked()).toBe(true)
+  await clock.advance(2000)
+  expect(parked().at(-1)).toBe(false)
 })

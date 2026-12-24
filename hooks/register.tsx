@@ -27,7 +27,7 @@ import { edge as EDGE } from '../edges/active.mjs'
 import * as diag from './diag.ts'
 import { dismissNote, matchDismiss, parseDismissArgs } from './dismiss.ts'
 import { aq, dlog, insightsCmd, ledger, sendLedger, storeEnv } from './store-client.ts'
-import { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, WAKE_SETTLE_MS, brokerAnswerFits, brokerFailed, brokerListen, brokerStandIn, brokerOnly, brokerPublish, doctorHint, edgeCall, edgeDiag, edgeOnline, edgeState, goOffline, isNetworkFailure, markerOf, net } from './broker.ts'
+import { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, WAKE_SETTLE_MS, brokerAnswerFits, brokerFailed, brokerListen, brokerStandIn, brokerOnly, brokerPublish, doctorHint, edgeCall, edgeDiag, edgeOnline, edgeState, goOffline, hasSession, isNetworkFailure, isNoSession, markerOf, net, noSession } from './broker.ts'
 export { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, brokerAnswerFits, brokerOnly, doctorHint, isNetworkFailure }
 import type { EdgeHost } from './broker.ts'
 import { checkFreshness, freshness, freshnessNext, newerVersion, staleness, updateCommand } from './freshness.ts'
@@ -701,9 +701,13 @@ async function deliver($: any, d: { id: string; rev: number; marker: string; mes
           if (r && 'drop' in r && r.drop) throw new Error(`submit dropped: ${r.drop}`)
         }
       } catch (err) {
-        dlog($, `needs-attention: delivering ${d.id} failed, will retry: ${String(err).slice(0, 160)}`)
+        // A process whose conversation went on elsewhere cannot take an answer either: it says so
+        // at the next sync, and the store gives the card to the copy.
+        if (isNoSession(err)) noSession($, Number(await $.clock.now()))
+        else dlog($, `needs-attention: delivering ${d.id} failed, will retry: ${String(err).slice(0, 160)}`)
         return
       }
+      hasSession()
       injected.add(d.marker)
     }
   }
@@ -747,7 +751,8 @@ async function poll($: any) {
     lastSyncAt = t
     synced = true
     const s = await aq($, 'sync', { lane, token, started, session: await $.session.id(), cwd, busy: isBusy,
-      ...(edgeState.server && !net.offlineSince && t >= edgeState.standInQuietUntil ? { stand_in: true } : {}) })
+      // A process left without a session says so, and does not offer to stand in for others.
+      ...(edgeState.noSession ? { parked: true } : edgeState.server && !net.offlineSince && t >= edgeState.standInQuietUntil ? { stand_in: true } : {}) })
     if (!firstSyncDone) { firstSyncDone = true; trace.startupStep('first queue sync done', null, s.ok ? undefined : `failed: ${String(s.error).slice(0, 80)}`) }
     if (!s.ok) return
     isOwner = !!s.owner
@@ -847,16 +852,32 @@ async function selectCard($: any, id: string) {
   void update($, flash, () => null)
 }
 
-async function toggleReply($: any, id: string) {
+async function toggleReply($: any, id: string, surface?: string) {
   // Hold the card while its reply is written: a queue update must not move the keys to another.
   await update($, paneCursor, () => id)
   const next = await update($, replyTo, cur => (cur === id ? null : id))
-  // A pressed Button does not take the keyboard; re-opening with focus hands the
-  // pane the keys (when the composer is empty) so the autoFocus Input gets them.
-  if (next === id) {
-    const r = await $.ui.open({ id: PANE, title: 'Needs Attention', focus: true })
-    await update($, flash, () => (r.isPlaced ? 'Type the reply, Enter sends, Esc returns to the prompt.' : null))
+  if (next !== id) return
+  // A pane without the keyboard asks for it (granted only over an empty composer), and its ring
+  // then starts on the autoFocus Input. A pane that holds it already, as after a click on Reply or
+  // the r key, keeps its ring on the button: autoFocus counts only as the keys arrive, so the ring
+  // is moved to the field. The engine waits for the field to be drawn.
+  const r = await $.ui.open({ id: PANE, title: 'Needs Attention', focus: true })
+  if (!r.isPlaced) return void (await update($, flash, () => null))
+  const toField = async (): Promise<{ deny?: string }> => {
+    try { return (await $.ui.focus({ requestId: PANE, key: `input-${id}` })) ?? {} } catch (err) { return { deny: String(err) } }
   }
+  const hasKeys = async () => {
+    try { return (await $.ui.panes()).some((p: any) => p.id === PANE && p.isFocused) } catch { return false }
+  }
+  let moved = await toField()
+  // Refused while the pane holds the keys: another move (its own autoFocus as the keys arrived) came first.
+  let held = !!moved.deny && await hasKeys()
+  if (held) { moved = await toField(); held = !!moved.deny }
+  if (moved.deny) diag.note('pane', `reply field not focused: ${moved.deny.slice(0, 120)}`)
+  // Still refused: the keyboard is elsewhere (text in the prompt, a dialog) and is the person's to give.
+  await update($, flash, () => (!moved.deny ? 'Type the reply, Enter sends, Esc returns to the prompt.'
+    : held ? 'Tab to the reply field, then type.'
+    : `The keyboard is not in the pane: click the reply field${surface === 'terminal' ? ' or press ctrl+x tab' : ''}, then type.`))
 }
 
 // The shell command that reopens a lane's Claude session (its last known cwd and
@@ -1057,6 +1078,8 @@ async function doctorChecks($: any, opts: { roundtrip?: boolean } = {}) {
     detail: `${describeEvery(every)} · last ${ago(now, lastSyncAt)} · lane owner ${isOwner ? 'yes' : 'no'} · ${open.length} open of ${mine.length} here`,
     next: 'the local store is not being read; restart this session, and if it stays, run /needs-attention doctor again and send the output to the mod owner',
   })
+  // Before the broker rows: a process finds this out from a refused delivery too, with no broker set.
+  if (edgeState.noSession) rows.push({ state: 'warn', label: 'No session', detail: 'this process has no session: its conversation goes on in another one, which has its cards', next: 'answer and work in that session; this window can be closed' })
   if (!edgeState.server) {
     rows.push({ state: 'info', label: 'Broker', detail: 'off: add "broker": "<connector name as /mcp lists it>" to profile.json to turn it on' })
     return { text: renderDoctor(identity, rows) }
@@ -1522,7 +1545,7 @@ async function renderPane($: any, e: any) {
           {answerable && r.kind === 'decision' && (r.options ?? []).map((o, i) => (
             <Button key={`opt-${r.id}-${i}`} label={o.slice(0, 30)} {...hk(String(i + 1))} onPress={pressed($, `opt-${r.id}-${i}`, () => respond($, r, 'reply', o))} />
           ))}
-          {answerable && <Button key={`reply-${r.id}`} label="Reply" {...hk('r')} onPress={pressed($, `reply-${r.id}`, () => toggleReply($, r.id))} />}
+          {answerable && <Button key={`reply-${r.id}`} label="Reply" {...hk('r')} onPress={pressed($, `reply-${r.id}`, () => toggleReply($, r.id, surface))} />}
           {answerable && r.state === 'awaiting_human' && <Button key={`defer-${r.id}`} label="Defer" {...hk('f')} onPress={pressed($, `defer-${r.id}`, () => respond($, r, 'defer'))} />}
           {stale && <Button key={`dismiss-${r.id}`} label="Dismiss" variant="primary" {...kb('x')} onPress={pressed($, `dismiss-${r.id}`, () => dismiss($, [r]))} />}
           {answerable && r.source === 'turn-end' && <Button key={`naq-${r.id}`} label="Not a question" {...hk('n')} onPress={pressed($, `naq-${r.id}`, () => notAQuestion($, r))} />}
