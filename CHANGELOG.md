@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.9.1 — 2026-12-24
+
+A conversation sent to the background takes its open cards with it. The original process keeps
+running without a session: it could neither reach a broker nor take an answer, yet the cards stayed
+with it. An answer given at the broker was never collected, and one given from the pane reached the
+copy but left the card showing as answered for good. Now the original notices when the host refuses
+its calls twice, most of a minute apart, says so, and its open cards go to the copy, which sends
+them, collects their answers and closes them. It also stops calling the broker every minute (one try
+every ten minutes, in case it has a session again) and no longer offers to stand in for ended
+sessions. `/needs-attention doctor` says when a process is in this state. Nothing moves on a lapsed
+lease alone, as after the machine slept, and a card several sessions share goes only to that
+conversation's own copy.
+
+A broker should expect an ask's `lane` and `sessionId` to change in an update (`edges/README.md`).
+
 ## 1.9.0 — 2026-12-23
 
 Wrap-up cards of sessions that have ended can be answered through a broker. One running session at a

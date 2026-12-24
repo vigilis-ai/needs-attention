@@ -86,7 +86,7 @@ function enableWal(db, budgetMs = 15000) {
 
 // Bump with every change to the tables or migrations below. A store already at this version (or a
 // newer one, written by a newer copy of the mod) skips the schema check and its write lock.
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 6
 
 // Every session starts a store process every few seconds. node:sqlite has no
 // SQLITE_FCNTL_PERSIST_WAL, so the last connection to close checkpointed the WAL and deleted
@@ -188,6 +188,10 @@ export function open(path = dataPaths().db, { readOnly = false } = {}) {
     // one it stopped naming is pointed out to it. duplicate_of: the open item it was closed as
     // repeating, when the agent named the same work twice in other words.
     add('items', 'unlisted', 'INTEGER DEFAULT 0'); add('items', 'duplicate_of')
+    // Since when the lane's process has had no session (6): the original of a conversation sent to
+    // the background runs on and keeps its lane, but can neither reach a broker nor take an answer.
+    // It says so itself with each sync; cleared the moment it stops saying so.
+    add('lanes', 'parked_at')
     if (Number(db.prepare('PRAGMA user_version').get().user_version) < SCHEMA_VERSION) db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
   })
   return db
@@ -537,6 +541,37 @@ function rehomeWrapup(db, id, { check = false } = {}) {
   event(db, id, home.lane, 'moved', { from: r.origin_lane })
   return true
 }
+// Whether the lane's process has said it has no session. Not the same as a lapsed lease, which every
+// session has after the machine slept: only the process itself knows it was left behind.
+const isParked = (db, lane) => !!db.prepare('SELECT parked_at FROM lanes WHERE lane = ?').get(lane)?.parked_at
+// The lane a lane joined this card from as the copy of its conversation (carry); kept with the card
+// for as long as it is open.
+function carriedFrom(db, id, lane) {
+  const e = db.prepare("SELECT detail FROM events WHERE request_id = ? AND lane = ? AND type = 'carried' ORDER BY seq DESC LIMIT 1").get(id, lane)
+  try { return e ? JSON.parse(e.detail).from ?? null : null } catch { return null }
+}
+// A card whose session has none left goes to the copy of its conversation, which is on it (S14). The
+// copy then sends it to the broker and collects its answer, and the card closes on the copy's word
+// alone: before, an answer at the broker was never collected, and one from the pane left the card
+// answered for good, waiting on the original. Only to that conversation's own copy, never to another
+// session that shares the card. The lane it left is off the card.
+// check: only say whether it would move, without writing.
+function handOver(db, id, { check = false } = {}) {
+  const r = id ? getReq(db, id) : null
+  if (!r || r.kind === 'approval' || ['resolved', 'superseded', 'withdrawn'].includes(r.state) || !isParked(db, r.origin_lane)) return false
+  const copy = reqLanes(db, id).find(l => l.lane !== r.origin_lane && !isParked(db, l.lane) && carriedFrom(db, id, l.lane) === r.origin_lane)
+  if (!copy) return false
+  if (check) return true
+  db.prepare('UPDATE requests SET origin_lane = ?, updated_at = ? WHERE id = ?').run(copy.lane, now(), id)
+  db.prepare('DELETE FROM request_lanes WHERE request_id = ? AND lane = ?').run(id, r.origin_lane)
+  event(db, id, copy.lane, 'moved', { from: r.origin_lane, why: 'no-session' })
+  recompute(db, id)
+  return true
+}
+// Open cards of lanes that have said so, for the sync to hand over. Read-only.
+const parkedCards = db => db.prepare(`SELECT r.id FROM requests r JOIN lanes l ON l.lane = r.origin_lane
+  WHERE r.${OPEN} AND r.kind != 'approval' AND l.parked_at IS NOT NULL`).all().map(r => r.id).filter(id => handOver(db, id, { check: true }))
+
 // Waiting cards that no longer match their items: settled by a session still running a version that
 // left the card alone, or left behind by a copy that took the items. Read-only; the caller takes the
 // lock when there is one to put right.
@@ -670,12 +705,12 @@ function settleWrapup(db, r, text, via, shown = []) {
 }
 
 // Cards that have closed here while the broker still holds them open, for this session to close
-// there: its own, those of sessions no longer running, and those it is on with another session, as
-// the copy of a conversation is (S14): the original may be running and yet not reach the broker.
+// there: its own, those of sessions no longer running or left without a session, and those it is on
+// with another session, as the copy of a conversation is (S14).
 function brokerLeft(db, lane) {
   return db.prepare(`SELECT r.id, r.origin_lane FROM broker_sent b JOIN requests r ON r.id = b.request_id
     WHERE r.state IN ('resolved','superseded','withdrawn') AND COALESCE(r.local, 0) = 0 ORDER BY r.updated_at`).all()
-    .filter(r => r.origin_lane === lane || !laneOwner(db, r.origin_lane) || !!getLane(db, r.id, lane)).slice(0, 20).map(r => r.id)
+    .filter(r => r.origin_lane === lane || !laneOwner(db, r.origin_lane) || isParked(db, r.origin_lane) || !!getLane(db, r.id, lane)).slice(0, 20).map(r => r.id)
 }
 
 // Wrap-up cards outlive their session, so nobody sends them to the broker or collects their answers.
@@ -689,10 +724,10 @@ function standIn(db, a) {
   if (!canStandIn()) return null
   const held = db.prepare('SELECT token, until FROM stand_in WHERE id = 1').get()
   const isMine = !!held && held.token === a.token
-  const cards = !a.stand_in || !a.token || isPaused(db, a.lane) ? [] : db.prepare(`SELECT r.id, r.origin_lane, l.session FROM requests r
+  const cards = !a.stand_in || a.parked || !a.token || isPaused(db, a.lane) ? [] : db.prepare(`SELECT r.id, r.origin_lane, l.session FROM requests r
       JOIN request_lanes l ON l.request_id = r.id AND l.lane = r.origin_lane
       WHERE r.source = 'wrap-up' AND r.state IN ('awaiting_human','deferred') AND COALESCE(r.local, 0) = 0 AND r.created_at > ? ORDER BY r.created_at DESC`)
-    .all(isoAgo(STAND_IN_DAYS * 864e5)).filter(r => /^[A-Za-z0-9_-]{6,64}$/.test(r.session ?? '') && laneOwner(db, r.origin_lane)?.session !== r.session)
+    .all(isoAgo(STAND_IN_DAYS * 864e5)).filter(r => /^[A-Za-z0-9_-]{6,64}$/.test(r.session ?? '') && (laneOwner(db, r.origin_lane)?.session !== r.session || isParked(db, r.origin_lane)))
   if (!cards.length) {
     if (isMine) db.prepare('DELETE FROM stand_in WHERE id = 1 AND token = ?').run(a.token)
     return []
@@ -1046,6 +1081,8 @@ const commands = {
       }
       // And the wrap-up card that lists them, once all it still lists are here.
       const cards = rows.filter(r => r.source === 'wrap-up').map(r => r.id).filter(id => rehomeWrapup(db, id))
+      // And every card of a session already known to have none left.
+      for (const r of rows) if (!cards.includes(r.id) && handOver(db, r.id)) cards.push(r.id)
       return { ok: true, carried: rows.map(r => r.id), ...(moved ? { items_moved: moved } : {}), ...(cards.length ? { cards_moved: cards } : {}) }
     })
   },
@@ -1307,7 +1344,7 @@ const commands = {
     const fresh = mine && a.token !== undefined && mine.owner_token === a.token &&
       Date.now() - Date.parse(mine.last_seen) < HEARTBEAT_REFRESH_MS() &&
       mine.session === (a.session ?? null) && mine.cwd === (a.cwd ?? null) && !!mine.busy === !!a.busy &&
-      (mine.owner_started ?? null) === (Number.isFinite(a.started) ? a.started : null) &&
+      (mine.owner_started ?? null) === (Number.isFinite(a.started) ? a.started : null) && !!mine.parked_at === !!a.parked &&
       (!a.session || (known && known.lane === a.lane && known.cwd === (a.cwd ?? '')))
     const own = fresh ? { owner: true, took_over: false, requeued: 0 } : tx(db, () => {
       const row = db.prepare('SELECT * FROM lanes WHERE lane = ?').get(a.lane)
@@ -1319,6 +1356,11 @@ const commands = {
       if (live && live.owner_token !== a.token && !newer) return { owner: false, holder: live.session, seen: live.last_seen, same_session: !!a.session && live.session === a.session }
       const tookOver = !row || row.owner_token !== a.token
       commands.heartbeat(db, a)
+      // The process says whether it still has a session (parked: it has none).
+      if (!!row?.parked_at !== !!a.parked) {
+        db.prepare('UPDATE lanes SET parked_at = ? WHERE lane = ?').run(a.parked ? now() : null, a.lane)
+        event(db, null, a.lane, a.parked ? 'parked' : 'unparked', {})
+      }
       if (a.session) db.prepare(`INSERT INTO session_lanes (session, lane, cwd) VALUES (?,?,?)
         ON CONFLICT(session) DO UPDATE SET lane = excluded.lane, cwd = excluded.cwd`)
         .run(a.session, a.lane, a.cwd ?? '')
@@ -1331,6 +1373,8 @@ const commands = {
     })
     // Whatever the profile says now: a card left waiting on settled items is put right.
     if (staleWrapups(db).length) tx(db, () => { for (const id of staleWrapups(db)) { refreshWrapup(db, id); rehomeWrapup(db, id) } })
+    // And the cards of a session left without one go to the copy of its conversation.
+    if (parkedCards(db).length) tx(db, () => { for (const id of parkedCards(db)) handOver(db, id) })
     const list = { ...commands.list(db, {}), overlay: loadOverlay(), install: queueInstallId(db), paused: isPaused(db, a.lane) }
     if (!own.owner) return { ok: true, ...own, pending: [], watch: [], ...list }
     const watch = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND ${WATCHABLE}`).all(a.lane).map(r => ({ id: r.id, verify_command: r.verify_command }))

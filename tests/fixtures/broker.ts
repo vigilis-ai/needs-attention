@@ -12,7 +12,7 @@ export const card = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 })
 
-export function fixture(on: any, { broker = true, cards = [] as any[], messages = 3, answers = [] as any[], autoCards = true, link = { up: true }, refuse = [] as string[], left = [] as string[], standIn = null as { id: string; session: string }[] | null, refuseStandIn = false } = {}) {
+export function fixture(on: any, { broker = true, cards = [] as any[], messages = 3, answers = [] as any[], autoCards = true, link = { up: true }, refuse = [] as string[], left = [] as string[], standIn = null as { id: string; session: string }[] | null, refuseStandIn = false, session = { bound: true } } = {}) {
   const clock = mock.clock(on)
   mock.env(on, { AQ_LANE: 'web' })
   const calls: { cmd: string; args: any }[] = []
@@ -40,6 +40,8 @@ export function fixture(on: any, { broker = true, cards = [] as any[], messages 
     // The kit turns a throwing hook into "no implementation", so the timeout comes back as the
     // failed call's text, which edgeCall raises with the same message.
     if (!link.up) return { value: { content: [{ type: 'text', text: 'Task failed: The operation timed out.' }], isError: true } }
+    // The original of a conversation sent to the background: the host refuses its calls.
+    if (!session.bound) return { value: { content: [{ type: 'text', text: 'HooksError: needs-attention: $.mcp.call is not available in this mode: no session is bound in this process (the REPL has not mounted and no headless session is built)' }], isError: true } }
     if (e.tool === 'edge_put_ask' && refuse.some(id => e.args.ask.id.endsWith(id))) return { value: { content: [{ type: 'text', text: '{"error":"marker is required"}' }], isError: true } }
     if (refuseStandIn && e.tool === 'edge_answers' && e.args.standIn) return { value: { content: [{ type: 'text', text: '{"error":"unknown argument"}' }], isError: true } }
     const body = e.tool === 'edge_answers' ? { answers: answers.splice(0), known: cards.map(c => `na-abcd1234-${c.id}`) } : {}

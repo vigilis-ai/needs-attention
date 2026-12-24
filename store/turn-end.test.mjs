@@ -170,6 +170,92 @@ test('a card a copy joined is aside once the copy answers a later question of it
   assert.equal(card(old).aside, true)
 })
 
+// --- the original of a conversation sent to the background (S14) ---------------------------------
+// It runs on and keeps its lane, but has no session: it says so with each sync (parked).
+const sync = (lane, extra = {}, env = {}) => aq('sync', { lane, token: `t-${lane}`, session: `s-${lane}`, cwd: '/w', ...extra }, env)
+const copied = (title = 'Delete the old branches?') => {
+  sync('web')
+  const id = aq('publish', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w', ...TURN_END, title }).id
+  sync('copy')
+  aq('carry', { lane: 'copy', token: 't-copy', session: 's-copy', cwd: '/w', from_lane: 'web', from_session: 's-web' })
+  return id
+}
+const shape = id => [card(id).origin_lane, card(id).state, card(id).lanes.map(l => l.lane)]
+
+test('a session left without one hands its cards to the copy of its conversation, which answers for them alone', () => {
+  const id = copied()
+  aq('broker-sent', { sent: [{ id, state: 'open' }] })
+  assert.deepEqual(shape(id), ['web', 'awaiting_human', ['web', 'copy']])
+  sync('web', { parked: true })
+  assert.deepEqual(shape(id), ['copy', 'awaiting_human', ['copy']], 'at the very sync that says so')
+  const ledger = JSON.parse(execFileSync('node', ['--no-warnings', join(dirname(AQ), 'ledger.mjs'), 'broker-asks', JSON.stringify({ ids: [id] })], { env: { ...process.env, AQ_DB: db }, encoding: 'utf8' })).records[0]
+  assert.deepEqual([ledger.lane, ledger.sessionId, ledger.state], ['copy', 's-copy', 'open'], 'what the broker is sent names the copy')
+  // Answered from the pane or the broker: the copy takes it, and nothing waits on the original.
+  aq('respond', { id, rev: card(id).rev, response: 'reply', text: 'Yes', via: 'duet' })
+  assert.deepEqual(aq('pending', { lane: 'web' }).deliveries, [])
+  const [d] = aq('pending', { lane: 'copy' }).deliveries
+  aq('delivered', { id, lane: 'copy', token: 't-copy', rev: d.rev })
+  assert.equal(card(id).state, 'resolved')
+  assert.deepEqual(sync('copy').broker_left, [id], 'and closes it at the broker')
+})
+
+test('a card already answered, waiting on a session that has none, closes on the copy\'s word', () => {
+  const id = copied()
+  aq('respond', { id, rev: card(id).rev, response: 'reply', text: 'Yes' })
+  const [d] = aq('pending', { lane: 'copy' }).deliveries
+  aq('delivered', { id, lane: 'copy', token: 't-copy', rev: d.rev })
+  assert.equal(card(id).state, 'human_responded', 'the original has yet to take it')
+  sync('web', { parked: true })
+  assert.deepEqual(shape(id), ['copy', 'resolved', ['copy']])
+})
+
+test('only a process that says it has no session hands over: a lapsed lease, as after sleep, moves nothing', async () => {
+  const id = copied()
+  const { DatabaseSync } = await import('node:sqlite')
+  const d = new DatabaseSync(db)
+  d.prepare("UPDATE lanes SET last_seen = ? WHERE lane = 'web'").run(new Date(Date.now() - 36e5).toISOString())
+  d.close()
+  sync('copy')
+  assert.deepEqual(shape(id), ['web', 'awaiting_human', ['web', 'copy']])
+  // It says so, then has a session again: what moved stays with the copy, and it is itself again.
+  sync('web', { parked: true })
+  assert.equal(card(id).origin_lane, 'copy')
+  const mine = aq('publish', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w', ...TURN_END, title: 'Export as CSV?' }).id
+  sync('web')
+  sync('copy')
+  assert.deepEqual([card(id).origin_lane, card(mine).origin_lane], ['copy', 'web'])
+})
+
+test('a card goes only to the copy of that conversation, never to another session that shares it', () => {
+  sync('web')
+  const SHARED = { kind: 'action', title: 'Sign in again', ask: 'Sign in again in your own terminal.', blocked: 'the deploy', continues: 'tests', defer_consequence: 'the deploy waits', dedupe_key: 'sso:demo', verify_command: 'aws sts get-caller-identity --profile demo' }
+  const id = aq('publish', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w', ...SHARED }).id
+  sync('api')
+  assert.equal(aq('publish', { lane: 'api', token: 't-api', session: 's-api', cwd: '/w', ...SHARED }).id, id)
+  sync('web', { parked: true })
+  sync('api')
+  assert.deepEqual(shape(id), ['web', 'awaiting_human', ['web', 'api']], 'api is not its copy')
+  sync('copy')
+  assert.deepEqual(aq('carry', { lane: 'copy', token: 't-copy', session: 's-copy', cwd: '/w', from_lane: 'web', from_session: 's-web' }).cards_moved, [id], 'a copy made after it said so takes them as it joins')
+  assert.deepEqual(shape(id), ['copy', 'awaiting_human', ['api', 'copy']])
+})
+
+test('a session without one is not given the stand-in, and its closed cards are closed at the broker by any session', async () => {
+  sync('web')
+  const id = aq('publish', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w', ...TURN_END, title: 'Delete the old branches?' }).id
+  aq('broker-sent', { sent: [{ id, state: 'open' }] })
+  aq('answered-here', { lane: 'web', token: 't-web', ids: [id] })
+  assert.deepEqual(sync('other').broker_left, [], 'its own session is running, and closes it there')
+  sync('web', { parked: true })
+  assert.deepEqual(sync('other').broker_left, [id])
+  assert.equal(sync('web', { parked: true, stand_in: true }, { AQ_STAND_IN: '1' }).stand_in.length, 0)
+  const { DatabaseSync } = await import('node:sqlite')
+  const parkedAt = () => { const d = new DatabaseSync(db); const r = d.prepare("SELECT parked_at FROM lanes WHERE lane = 'web'").get(); d.close(); return r.parked_at }
+  assert.ok(parkedAt())
+  sync('web')
+  assert.equal(parkedAt(), null, 'cleared the moment it stops saying so')
+})
+
 test('list reads a queue from before cards had a source, which it opens read-only and never migrates', async () => {
   const id = pub().id
   const { DatabaseSync } = await import('node:sqlite')

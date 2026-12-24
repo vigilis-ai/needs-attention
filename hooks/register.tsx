@@ -27,7 +27,7 @@ import { edge as EDGE } from '../edges/active.mjs'
 import * as diag from './diag.ts'
 import { dismissNote, matchDismiss, parseDismissArgs } from './dismiss.ts'
 import { aq, dlog, insightsCmd, ledger, sendLedger, storeEnv } from './store-client.ts'
-import { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, WAKE_SETTLE_MS, brokerAnswerFits, brokerFailed, brokerListen, brokerStandIn, brokerOnly, brokerPublish, doctorHint, edgeCall, edgeDiag, edgeOnline, edgeState, goOffline, isNetworkFailure, markerOf, net } from './broker.ts'
+import { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, WAKE_SETTLE_MS, brokerAnswerFits, brokerFailed, brokerListen, brokerStandIn, brokerOnly, brokerPublish, doctorHint, edgeCall, edgeDiag, edgeOnline, edgeState, goOffline, hasSession, isNetworkFailure, isNoSession, markerOf, net, noSession } from './broker.ts'
 export { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, brokerAnswerFits, brokerOnly, doctorHint, isNetworkFailure }
 import type { EdgeHost } from './broker.ts'
 import { checkFreshness, freshness, freshnessNext, newerVersion, staleness, updateCommand } from './freshness.ts'
@@ -701,9 +701,13 @@ async function deliver($: any, d: { id: string; rev: number; marker: string; mes
           if (r && 'drop' in r && r.drop) throw new Error(`submit dropped: ${r.drop}`)
         }
       } catch (err) {
-        dlog($, `needs-attention: delivering ${d.id} failed, will retry: ${String(err).slice(0, 160)}`)
+        // A process whose conversation went on elsewhere cannot take an answer either: it says so
+        // at the next sync, and the store gives the card to the copy.
+        if (isNoSession(err)) noSession($, Number(await $.clock.now()))
+        else dlog($, `needs-attention: delivering ${d.id} failed, will retry: ${String(err).slice(0, 160)}`)
         return
       }
+      hasSession()
       injected.add(d.marker)
     }
   }
@@ -747,7 +751,8 @@ async function poll($: any) {
     lastSyncAt = t
     synced = true
     const s = await aq($, 'sync', { lane, token, started, session: await $.session.id(), cwd, busy: isBusy,
-      ...(edgeState.server && !net.offlineSince && t >= edgeState.standInQuietUntil ? { stand_in: true } : {}) })
+      // A process left without a session says so, and does not offer to stand in for others.
+      ...(edgeState.noSession ? { parked: true } : edgeState.server && !net.offlineSince && t >= edgeState.standInQuietUntil ? { stand_in: true } : {}) })
     if (!firstSyncDone) { firstSyncDone = true; trace.startupStep('first queue sync done', null, s.ok ? undefined : `failed: ${String(s.error).slice(0, 80)}`) }
     if (!s.ok) return
     isOwner = !!s.owner
@@ -1087,6 +1092,7 @@ async function doctorChecks($: any, opts: { roundtrip?: boolean } = {}) {
     else if (isAuthFailure(edgeDiag.error)) rows.push({ state: 'fail', label: 'Last error', detail: `${ago(now, edgeDiag.errorAt)}: ${what}`, next: `/mcp → "${edgeState.server}" → sign in again` })
     else rows.push({ state: 'fail', label: 'Last error', detail: `${ago(now, edgeDiag.errorAt)}: ${what}`, next: 'run /needs-attention doctor --roundtrip to find the step that fails, and send the output to the mod owner' })
   }
+  if (edgeState.noSession) rows.push({ state: 'warn', label: 'No session', detail: 'this process has no session: its conversation goes on in another one, which has its cards', next: 'answer and work in that session; this window can be closed' })
   if (edgeState.quietUntil > now) rows.push({ state: 'fixed', label: 'Backing off', detail: `next try in ${span(edgeState.quietUntil - now)}` })
   for (const r of open) {
     const id = `na-${edgeState.install}-${r.id}`
