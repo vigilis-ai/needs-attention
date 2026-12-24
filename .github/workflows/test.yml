@@ -30,7 +30,7 @@ jobs:
         run: node --test store/*.test.mjs codex/*.test.mjs
 
       - name: Install Claude Code
-        run: npm install --global @anthropic-ai/claude-code@2.1.346
+        run: npm install --global @anthropic-ai/claude-code@2.1.358
 
       - name: Runtime tests
         run: claude plugin test .

@@ -15,6 +15,11 @@ conversation's own copy.
 
 A broker should expect an ask's `lane` and `sessionId` to change in an update (`edges/README.md`).
 
+Reply puts the keyboard in the reply field. Pressed with a click or `r` while the pane already had
+the keyboard, it opened the field and left the keys on the Reply button. When the keyboard cannot
+move there (text in the prompt, a dialog), the pane now says how to reach the field in place of
+"Type the reply".
+
 ## 1.9.0 — 2026-12-23
 
 Wrap-up cards of sessions that have ended can be answered through a broker. One running session at a
