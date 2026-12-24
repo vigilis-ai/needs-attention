@@ -7,4 +7,5 @@ export declare const edge: {
   probeUrl: string | null
   limits: { optionMax: number; maxOptions: number; briefMax: number } | null
   stats: boolean
+  standIn?: boolean
 }

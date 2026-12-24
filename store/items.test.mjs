@@ -179,6 +179,7 @@ test('a store written before open items gets the items table', async () => {
 
 // --- items settled while their card waits -------------------------------------------------------
 const settle = (id, lane = 'web', state = 'done') => aq('item-settle', { id, lane, token: `t-${lane}`, state })
+const ledger = (cmd, args = {}) => JSON.parse(execFileSync('node', ['--no-warnings', join(dirname(AQ), 'ledger.mjs'), cmd, JSON.stringify(args)], { env: { ...process.env, AQ_DB: db, AQ_OVERLAY: join(dir, 'profile.json') }, encoding: 'utf8' })).records
 
 test('settling the last open item closes the wrap-up card that lists it', () => {
   itemsOn()
@@ -322,17 +323,113 @@ test('an item settled and raised again is a new item on a new card; one that mov
   assert.deepEqual([first, second, third].map(i => card(i).state), ['resolved', 'resolved', 'awaiting_human'])
 })
 
-test('a carried conversation keeps the card\'s title as it shrinks, and closes it for both sessions', () => {
+test('a wrap-up card goes with its items to the copy of a conversation: the copy is named, sends it and closes it', () => {
   itemsOn()
   live('web')
+  aq('items-carried', { lane: 'web', token: 't-web', typed: 'thanks' })
   const [a, b] = raise(['Update the toolkit', 'File the resume gap']).raised
+  const { id } = aq('wrapup', { lane: 'web', token: 't-web' })
+  const { rev } = card(id)
+  live('copy')
+  const r = aq('carry', { lane: 'copy', token: 't-copy', session: 's-copy', cwd: '/w', from_lane: 'web', from_session: 's-web' })
+  assert.deepEqual([r.carried, r.items_moved, r.cards_moved], [[id], 2, [id]])
+  // The original is still running, as the one of a conversation sent to the background is.
+  assert.equal(live('web').owner, true)
+  const c = card(id)
+  assert.deepEqual([c.origin_lane, c.title, c.rev, c.lanes.map(l => l.lane)], ['copy', '2 open items left in copy', rev, ['copy']])
+  assert.deepEqual([ledger('broker-asks', { ids: [id] })[0]].map(x => [x.lane, x.sessionId, x.state]), [['copy', 's-copy', 'open']], 'what the broker is sent names the copy')
+  assert.equal(aq('carry', { lane: 'copy', token: 't-copy', session: 's-copy', cwd: '/w', from_lane: 'web', from_session: 's-web' }).cards_moved, undefined, 'once')
+  settle(a, 'copy')
+  assert.equal(card(id).title, '1 open item left in copy')
+  assert.deepEqual(settle(b, 'copy').card, { id, state: 'closed' })
+  assert.deepEqual([card(id).state, ...card(id).lanes.map(l => l.outcome)], ['resolved', 'settled'])
+})
+
+test('the copy takes the answer to the card it now has; the session it came from is not waited on', () => {
+  itemsOn()
+  live('web')
+  const [a] = raise([{ text: 'File the resume gap', proposal: 'file' }]).raised
   const { id } = aq('wrapup', { lane: 'web', token: 't-web' })
   live('copy')
   aq('carry', { lane: 'copy', token: 't-copy', session: 's-copy', cwd: '/w', from_lane: 'web', from_session: 's-web' })
-  settle(a, 'copy')
-  assert.equal(card(id).title, '1 open item left in web')
-  settle(b, 'copy')
-  assert.deepEqual([card(id).state, ...card(id).lanes.map(l => l.outcome)], ['resolved', 'settled', 'settled'])
+  aq('respond', { id, rev: card(id).rev, response: 'reply', text: 'Accept the proposals', via: 'duet' })
+  assert.deepEqual(aq('pending', { lane: 'web' }).deliveries, [])
+  const [d] = aq('pending', { lane: 'copy' }).deliveries
+  aq('delivered', { id, lane: 'copy', token: 't-copy', rev: d.rev })
+  assert.equal(card(id).state, 'resolved')
+  assert.equal(item(a).accepted, 1)
+})
+
+test('an answered card stays with both sessions: its answer is on its way', () => {
+  itemsOn()
+  live('web')
+  raise(['Update the toolkit'])
+  const { id } = aq('wrapup', { lane: 'web', token: 't-web' })
+  aq('respond', { id, rev: card(id).rev, response: 'reply', text: 'Keep them all open' })
+  live('copy')
+  const r = aq('carry', { lane: 'copy', token: 't-copy', session: 's-copy', cwd: '/w', from_lane: 'web', from_session: 's-web' })
+  assert.deepEqual([r.carried, r.cards_moved, card(id).origin_lane], [[id], undefined, 'web'])
+  assert.deepEqual(card(id).lanes.map(l => l.lane), ['web', 'copy'])
+})
+
+test('one card for several ended sessions moves to a copy only once all it still lists is there', async () => {
+  // Two ended sessions on one card, one of them resumed as a copy: the other still has an item on it.
+  const { id } = await digest()
+  aq('sync', { lane: 'again', token: 't-again', session: 's-again', cwd: '/w' })
+  const c = aq('carry', { lane: 'again', token: 't-again', session: 's-again', cwd: '/w', from_lane: 'old1', from_session: 's-old1' })
+  assert.deepEqual([c.items_moved, c.cards_moved, card(id).origin_lane], [1, undefined, 'old1'])
+  const left = aq('items', { all: true }).items.find(i => i.lane === 'old2')
+  assert.deepEqual(aq('item-settle', { id: left.id, by: 'person', state: 'done' }).card, { id, state: 'waiting', open: 1 })
+  aq('sync', { lane: 'watcher', token: 't-w', session: 's-w', cwd: '/x' })
+  assert.deepEqual([card(id).origin_lane, card(id).title], ['again', '1 open item left in again'])
+  assert.deepEqual(card(id).lanes.map(l => l.lane), ['old2', 'again'], 'the session it left is off it; the other ended one closes with it')
+})
+
+test('a sync moves a card that a copy made by an older version left with the session it came from', async () => {
+  itemsOn()
+  live('web')
+  const [a] = raise(['Update the toolkit']).raised
+  const { id } = aq('wrapup', { lane: 'web', token: 't-web' })
+  live('copy')
+  // What 1.9.0 left: the copy on the card and the item with it, the card still the original's.
+  const { DatabaseSync } = await import('node:sqlite')
+  const d = new DatabaseSync(db)
+  d.prepare("INSERT INTO request_lanes (request_id, lane, session, cwd, joined_at) VALUES (?, 'copy', 's-copy', '/w', ?)").run(id, new Date(Date.now() + 1000).toISOString())
+  d.prepare("UPDATE items SET lane = 'copy', session = 's-copy' WHERE id = ?").run(a)
+  d.close()
+  assert.equal(card(id).origin_lane, 'web')
+  aq('sync', { lane: 'other', token: 't-other', session: 's-other', cwd: '/x' })
+  assert.deepEqual([card(id).origin_lane, card(id).title, card(id).lanes.map(l => l.lane)], ['copy', '1 open item left in copy', ['copy']])
+  assert.equal(aq('events', { id }).events.filter(e => e.type === 'moved').length, 1)
+  aq('sync', { lane: 'other', token: 't-other', session: 's-other', cwd: '/x' })
+  assert.equal(aq('events', { id }).events.filter(e => e.type === 'moved').length, 1, 'once')
+})
+
+test('a card that closed while the broker holds it open is closed there by the copy too, the original being unable to', () => {
+  itemsOn()
+  live('web')
+  raise(['Update the toolkit'])
+  const { id } = aq('wrapup', { lane: 'web', token: 't-web' })
+  aq('broker-sent', { sent: [{ id, state: 'open' }] })
+  aq('respond', { id, rev: card(id).rev, response: 'reply', text: 'Keep them all open' })
+  live('copy')
+  aq('carry', { lane: 'copy', token: 't-copy', session: 's-copy', cwd: '/w', from_lane: 'web', from_session: 's-web' })
+  assert.deepEqual(live('copy').broker_left, [], 'still open')
+  for (const lane of ['web', 'copy']) aq('delivered', { id, lane, token: `t-${lane}`, rev: aq('pending', { lane }).deliveries[0].rev })
+  assert.equal(card(id).state, 'resolved')
+  assert.deepEqual([live('web').broker_left, live('copy').broker_left, live('other').broker_left], [[id], [id], []])
+  aq('broker-sent', { sent: [{ id, state: 'closed' }] })
+  assert.deepEqual([live('web').broker_left, live('copy').broker_left], [[], []], 'once')
+})
+
+test('what the person typed goes with the items to the copy, so a drop asked for before it was made still counts', () => {
+  live('web')
+  const [a] = raise(['Test on a phone']).raised
+  aq('items-carried', { lane: 'web', token: 't-web', typed: 'forget the phone test' })
+  live('copy')
+  aq('carry', { lane: 'copy', token: 't-copy', session: 's-copy', cwd: '/w', from_lane: 'web', from_session: 's-web' })
+  assert.equal(aq('item-settle', { id: a, lane: 'copy', token: 't-copy', state: 'dropped', quote: 'forget the phone test' }).ok, true)
+  assert.deepEqual([item(a).state, item(a).settled_by], ['dropped', 'person'])
 })
 
 test('items a reply passes over come back on a card; kept ones after a week, agreed ones never', async () => {
@@ -376,7 +473,6 @@ test('a settled card goes to the ledger as withdrawn with closed_by, and to the 
   live('web')
   const [a] = raise(['Update the toolkit']).raised
   const { id } = aq('wrapup', { lane: 'web', token: 't-web' })
-  const ledger = (cmd, args = {}) => JSON.parse(execFileSync('node', ['--no-warnings', join(dirname(AQ), 'ledger.mjs'), cmd, JSON.stringify(args)], { env: { ...process.env, AQ_DB: db, AQ_OVERLAY: join(dir, 'profile.json') }, encoding: 'utf8' })).records
   assert.equal(ledger('broker-asks', { ids: [id] })[0].marker, `c:${id}`)
   aq('broker-sent', { sent: [{ id, state: 'open' }] })
   settle(a)
@@ -442,4 +538,134 @@ test('cards another running session will close at the broker do not hide this se
   add('nk-mine', 'web', '2026-01-02T00:00:00.000Z')
   d.close()
   assert.deepEqual(live('web').broker_left, ['nk-mine'])
+})
+
+const BROKER = { AQ_STAND_IN: '1' }
+test('one running session at a time stands in at the broker for the wrap-up cards of ended ones', async () => {
+  itemsOn()
+  const end = async (lane, session = `sess-${lane}`) => {
+    aq('sync', { lane, token: `t-${lane}`, session, cwd: '/w' })
+    aq('items-raise', { lane, token: `t-${lane}`, session, cwd: '/w', raise: ['Step'] })
+    return aq('wrapup', { lane, token: `t-${lane}`, ended: true }).id
+  }
+  const sync = (lane, stand_in = true) => aq('sync', { lane, token: `t-${lane}`, session: `sess-${lane}`, cwd: '/x', ...(stand_in ? { stand_in } : {}) }, BROKER).stand_in
+  const a = await end('old1')
+  assert.equal(aq('sync', { lane: 'one', token: 't-one', session: 'sess-one', cwd: '/x', stand_in: true }, { AQ_STAND_IN: '0' }).stand_in, null, 'only where the broker takes such calls')
+  assert.deepEqual(sync('one', false), [], 'only a session that can reach the broker')
+  assert.deepEqual(sync('one'), [{ id: a, session: 'sess-old1' }])
+  assert.deepEqual(sync('two'), [], 'one at a time')
+  const b = await end('old2')
+  assert.deepEqual(sync('one').map(c => c.id).sort(), [a, b].sort(), 'and it keeps them')
+  assert.deepEqual(sync('one', false), [])
+  assert.equal(sync('two').length, 2, 'when the first can no longer reach the broker, the next takes over')
+  aq('sync', { lane: 'old1', token: 't-new', session: 'sess-old1', cwd: '/w' })
+  assert.deepEqual(sync('two').map(c => c.id), [b], 'a resumed session speaks for itself again')
+  aq('sync', { lane: 'old1', token: 't-new', session: 'sess-other', cwd: '/w' })
+  assert.equal(sync('two').length, 2, 'a different session under the same name does not')
+  aq('respond', { id: b, rev: 1, response: 'reply', text: 'Accept the proposals', via: 'duet' })
+  assert.deepEqual(sync('two').map(c => c.id), [a])
+  assert.equal(card(b).state, 'resolved', 'its answer needs nothing from the ended session')
+})
+
+test('every card of an ended session is stood in for, however many there are', async () => {
+  itemsOn()
+  live('web')
+  const { DatabaseSync } = await import('node:sqlite')
+  const d = new DatabaseSync(db)
+  for (let i = 0; i < 25; i++) {
+    d.prepare("INSERT INTO requests (id, kind, title, ask, origin_lane, source, state, created_at, updated_at) VALUES (?, 'decision', 't', 'a', ?, 'wrap-up', 'awaiting_human', ?, ?)").run(`nk-${i}`, `old${i}`, new Date().toISOString(), new Date().toISOString())
+    d.prepare('INSERT INTO request_lanes (request_id, lane, session, joined_at) VALUES (?, ?, ?, ?)').run(`nk-${i}`, `old${i}`, `sess-old${i}`, new Date().toISOString())
+  }
+  d.close()
+  assert.equal(aq('sync', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w', stand_in: true }, BROKER).stand_in.length, 25)
+})
+
+test('the stand-in passes to another session when it stops, and never takes a card kept on this machine', async () => {
+  itemsOn()
+  const { DatabaseSync } = await import('node:sqlite')
+  const write = (sql, ...v) => { const d = new DatabaseSync(db); d.prepare(sql).run(...v); d.close() }
+  aq('sync', { lane: 'old', token: 't-old', session: 'sess-old', cwd: '/w' })
+  aq('items-raise', { lane: 'old', token: 't-old', session: 'sess-old', cwd: '/w', raise: ['Step'] })
+  const { id } = aq('wrapup', { lane: 'old', token: 't-old', ended: true })
+  const sync = lane => aq('sync', { lane, token: `t-${lane}`, session: `sess-${lane}`, cwd: '/x', stand_in: true }, BROKER).stand_in.length
+  assert.deepEqual([sync('one'), sync('two')], [1, 0])
+  write('UPDATE stand_in SET until = ?', new Date(Date.now() - 1000).toISOString())
+  assert.deepEqual([sync('two'), sync('one')], [1, 0])
+  write('UPDATE requests SET local = 1 WHERE id = ?', id)
+  assert.equal(sync('two'), 0)
+  write('UPDATE requests SET local = 0, created_at = ? WHERE id = ?', new Date(Date.now() - 8 * 864e5).toISOString(), id)
+  assert.equal(sync('two'), 0, 'older than a broker keeps an ask')
+})
+
+// --- the same work named twice, and items the agent stopped naming -------------------------------
+const dup = (id, of, lane = 'web') => aq('item-settle', { id, lane, token: `t-${lane}`, state: 'duplicate', ...(of ? { duplicate_of: of } : {}) })
+
+test('the agent closes an item as a duplicate only of another open item of its session, which stays open', () => {
+  itemsOn()
+  live('web')
+  live('other')
+  const [a, b, c] = raise(['Apply your comments once you have been through the list', 'Apply review comments from the thread', 'Tidy the notes']).raised
+  const [x] = raise(['Step elsewhere'], [], 'other').raised
+  assert.match(dup(a).error, /duplicate_of/)
+  assert.match(dup(a, a).error, /not a duplicate of itself/)
+  assert.match(dup(a, x).error, /not an open item of this session/)
+  assert.match(dup(a, 'it-000000').error, /not an open item of this session/)
+  assert.match(aq('item-settle', { id: a, by: 'person', state: 'duplicate', duplicate_of: b }).error, /the person settles an item as done or dropped/)
+  settle(c)
+  assert.match(dup(a, c).error, /stays open/, 'not of one already settled: nothing would be left on the list')
+  assert.deepEqual(dup(a, b), { ok: true, id: a, state: 'duplicate', kept: b, open_items: 1 })
+  assert.deepEqual([item(a).state, item(a).settled_by, item(a).duplicate_of, item(b).state], ['duplicate', 'agent', b, 'open'])
+  assert.equal(dup(a, b).already, true)
+})
+
+test('a duplicate leaves its card, which closes saying so; the item kept takes what the person agreed to', () => {
+  itemsOn()
+  live('web')
+  const [a, b] = raise([{ text: 'Apply your comments', proposal: 'do' }, { text: 'Apply further comments', proposal: 'do' }]).raised
+  const { id } = aq('wrapup', { lane: 'web', token: 't-web' })
+  const [c] = raise(['Apply review comments from the thread']).raised
+  assert.deepEqual(dup(a, c).card, { id, state: 'waiting', open: 1 })
+  assert.equal(card(id).title, '1 open item left in web')
+  assert.deepEqual(dup(b, c), { ok: true, id: b, state: 'duplicate', kept: c, card: { id, state: 'closed' }, open_items: 1 })
+  assert.equal(card(id).note, 'its items were settled: 2 duplicate')
+  assert.equal(item(c).accepted, 0)
+  // Agreed on a card, then found to repeat another: the agreement is not asked for again.
+  const [d] = raise([{ text: 'File the resume gap', proposal: 'file' }]).raised
+  const w = aq('wrapup', { lane: 'web', token: 't-web' }).id
+  aq('respond', { id: w, rev: card(w).rev, response: 'reply', text: `file ${d}, keep ${c}` })
+  const [e] = raise(['File the gap in resuming']).raised
+  dup(d, e)
+  assert.deepEqual([item(e).accepted, item(e).proposal, item(e).state], [1, 'file', 'open'])
+})
+
+test('turns that end without naming an open item are counted, and the list given back points it out', async () => {
+  const { itemsText, ITEM_UNLISTED_TURNS } = await import('./tools.mjs')
+  live('web')
+  const [a, b] = raise(['Apply your comments', 'Tidy the notes']).raised
+  assert.deepEqual([item(a).unlisted, item(b).unlisted], [0, 0])
+  for (let i = 0; i < ITEM_UNLISTED_TURNS - 1; i++) raise([], [b])
+  assert.doesNotMatch(itemsText(aq('items', { lane: 'web' }).items, 'web'), /not listed/)
+  const [c] = raise(['Apply review comments from the thread'], [b]).raised
+  raise([], [], 'web') // a turn that ends with no block at all counts too
+  assert.deepEqual([item(a).unlisted, item(b).unlisted, item(c).unlisted], [ITEM_UNLISTED_TURNS + 1, 1, 1])
+  const text = itemsText(aq('items', { lane: 'web' }).items, 'web')
+  assert.match(text, new RegExp(`- ${a}: Apply your comments \\(not listed at the end of your last ${ITEM_UNLISTED_TURNS + 1} turns\\)`))
+  assert.doesNotMatch(text, new RegExp(`${b}: Tidy the notes \\(`))
+  assert.match(text, /settle it as duplicate with duplicate_of/)
+  assert.equal(item(a).state, 'open', 'counting closes nothing')
+  raise([], [a])
+  assert.equal(item(a).unlisted, 0, 'named again')
+  assert.doesNotMatch(itemsText(aq('items', { lane: 'web' }).items, 'web'), /not listed|duplicate/)
+})
+
+test('a store written before items could be duplicates gets the columns', async () => {
+  live('web')
+  const { DatabaseSync } = await import('node:sqlite')
+  const d = new DatabaseSync(db)
+  d.exec('ALTER TABLE items DROP COLUMN unlisted; ALTER TABLE items DROP COLUMN duplicate_of; PRAGMA user_version=4')
+  d.prepare("INSERT INTO items (id, lane, session, cwd, text, raised_at) VALUES ('it-aaaaaa', 'web', 's', '/w', 'Old item', ?)").run(new Date().toISOString())
+  d.close()
+  assert.equal(aq('items', { lane: 'web' }).items[0].unlisted, undefined, 'read as it is')
+  const [b] = raise(['New item']).raised
+  assert.deepEqual([item('it-aaaaaa').unlisted, dup('it-aaaaaa', b).ok], [1, true])
 })

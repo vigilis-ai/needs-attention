@@ -27,7 +27,7 @@ import { edge as EDGE } from '../edges/active.mjs'
 import * as diag from './diag.ts'
 import { dismissNote, matchDismiss, parseDismissArgs } from './dismiss.ts'
 import { aq, dlog, insightsCmd, ledger, sendLedger, storeEnv } from './store-client.ts'
-import { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, WAKE_SETTLE_MS, brokerAnswerFits, brokerFailed, brokerListen, brokerOnly, brokerPublish, doctorHint, edgeCall, edgeDiag, edgeOnline, edgeState, goOffline, isNetworkFailure, markerOf, net } from './broker.ts'
+import { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, WAKE_SETTLE_MS, brokerAnswerFits, brokerFailed, brokerListen, brokerStandIn, brokerOnly, brokerPublish, doctorHint, edgeCall, edgeDiag, edgeOnline, edgeState, goOffline, isNetworkFailure, markerOf, net } from './broker.ts'
 export { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, brokerAnswerFits, brokerOnly, doctorHint, isNetworkFailure }
 import type { EdgeHost } from './broker.ts'
 import { checkFreshness, freshness, freshnessNext, newerVersion, staleness, updateCommand } from './freshness.ts'
@@ -200,13 +200,17 @@ async function postTurnEndCard($: any, text: string) {
 }
 
 // The items a turn ended with: new ones raised, repeated ones counted (docs/scenarios.md, Open items).
+// A turn that ends without the block is recorded too while the lane has open items: the store counts
+// the turns an item went unnamed, so the agent is shown the ones it stopped naming.
 async function recordItems($: any, text: string) {
   const texts = openLineOf(text)
-  if (!texts.length) return
+  if (!texts.length && !openItems) return
   const open = await aq($, 'items', { lane, cwd })
   const { raise, again } = itemsOfTurn(open.ok ? open.items : [], texts)
   const res = await aq($, 'items-raise', { lane, token, session: await $.session.id(), cwd, raise, again })
   if (!res.ok) diag.note('items', `not recorded: ${res.error}`)
+  // Until the next sync counts them.
+  else openItems = Math.max(openItems, raise.length + again.length)
 }
 
 // Publish an end-of-turn card and keep the reply it came from in the local store, so the person
@@ -626,6 +630,8 @@ let autoCards = false
 // Profile open_items: the agent names work it leaves open in a closing block (docs/scenarios.md).
 let itemsOn = false
 let itemToolRegistered = false
+// How many open items the last sync counted for this lane.
+let openItems = 0
 let lastSyncAt = 0
 const ownOpen = () => lastRequests.some(r =>
   !['resolved', 'superseded', 'withdrawn'].includes(r.state) && r.lanes.some(l => l.lane === lane && l.outcome === 'open'))
@@ -708,7 +714,7 @@ async function deliver($: any, d: { id: string; rev: number; marker: string; mes
 
 // What the broker edge needs from this session.
 function edgeHost($: any): EdgeHost {
-  return { lane, requests: lastRequests, left: brokerLeft, busy: isBusy, onDelivered: () => kick($) }
+  return { lane, requests: lastRequests, left: brokerLeft, standIn, busy: isBusy, onDelivered: () => kick($) }
 }
 
 // A card that closed while its reply is being written is held this long.
@@ -717,6 +723,8 @@ let heldSince = 0
 let firstSyncDone = false
 // Cards closed here that the broker still holds open (store: brokerLeft).
 let brokerLeft: string[] = []
+// Cards of ended sessions this session sends and collects answers for (store: standIn).
+let standIn: { id: string; session: string }[] = []
 async function poll($: any) {
   if (!lane) return
   if (isPolling) { trace.count('poll skipped: previous poll still running'); return }
@@ -738,7 +746,8 @@ async function poll($: any) {
     if (every > POLL_MS && t - lastSyncAt < every - 1000) { trace.count('poll quiet (no store read)'); return }
     lastSyncAt = t
     synced = true
-    const s = await aq($, 'sync', { lane, token, started, session: await $.session.id(), cwd, busy: isBusy })
+    const s = await aq($, 'sync', { lane, token, started, session: await $.session.id(), cwd, busy: isBusy,
+      ...(edgeState.server && !net.offlineSince && t >= edgeState.standInQuietUntil ? { stand_in: true } : {}) })
     if (!firstSyncDone) { firstSyncDone = true; trace.startupStep('first queue sync done', null, s.ok ? undefined : `failed: ${String(s.error).slice(0, 80)}`) }
     if (!s.ok) return
     isOwner = !!s.owner
@@ -752,6 +761,8 @@ async function poll($: any) {
     watch = s.watch
     lastRequests = s.requests ?? []
     brokerLeft = Array.isArray(s.broker_left) ? s.broker_left : []
+    edgeState.standIn = Array.isArray(s.stand_in)
+    standIn = s.stand_in ?? []
     if (lastRequests.some(r => r.id === unlisted)) unlisted = ''
     if (isOwner && carryFrom) await carryOver($)
     if (isOwner && typeof s.paused === 'boolean' && s.paused !== paused) {
@@ -761,6 +772,7 @@ async function poll($: any) {
     quietPoll = s.overlay?.profile?.quiet_poll === true
     autoCards = s.overlay?.profile?.auto_cards === true
     itemsOn = s.overlay?.profile?.open_items === true
+    openItems = typeof s.items === 'number' ? s.items : 0
     // Its tool only where the profile asks for open items, so other sessions see no new tool.
     if (itemsOn && !itemToolRegistered) {
       itemToolRegistered = true
@@ -772,6 +784,7 @@ async function poll($: any) {
     if (isOwner && edgeState.server && edgeState.install && await edgeOnline($, t)) {
       brokerPublish($, t, edgeHost($)).catch(err => brokerFailed($, t, err, 'publish'))
       void brokerListen($, t, edgeHost($))
+      void brokerStandIn($, t, edgeHost($))
     }
     if (isOwner && (s.overlay?.profile?.ledger === true || (typeof s.overlay?.profile?.ledger === 'string' && s.overlay.profile.ledger))) sendLedger($)
     // A card that closed while the person writes a reply to it stays until they send or cancel, so
@@ -1914,7 +1927,7 @@ export const register: Register = on => {
   on('tool.run', { tool: 'mcp__needs-attention__attention_item' }, async ($, e) => {
     if (!isOwner) return notOwnerResult($)
     const a = e as any
-    const res = await aq($, 'item-settle', { id: a.id, lane, token, state: a.state, filed_as: a.filed_as, quote: a.quote, by: 'agent', where: 'session' })
+    const res = await aq($, 'item-settle', { id: a.id, lane, token, state: a.state, filed_as: a.filed_as, duplicate_of: a.duplicate_of, quote: a.quote, by: 'agent', where: 'session' })
     kick($)
     return toolResult($, res)
   }).catch(() => ({ result: JSON.stringify({ ok: false, error: 'Needs Attention store failed' }) }))

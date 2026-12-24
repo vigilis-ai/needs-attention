@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.9.0 — 2026-12-23
+
+Wrap-up cards of sessions that have ended can be answered through a broker. One running session at a
+time sends them and collects their answers, about once a minute; before, only the session that raised
+a card did, so one raised as its session ended was never sent, and an answer to one waited for a
+resume. A broker opts in with `standIn: true` in its edge (`edges/README.md`); others see no change.
+
+A wrap-up card goes with its items when a conversation is sent to the background or branched. The
+copy sends it to the broker and takes its answer, and its title names the copy. Before, the card stayed
+with the original session, which after being sent to the background can no longer reach a broker: the
+broker kept showing an old list, with items already settled, and an answer given there was never
+collected. Cards left this way are put right at the next sync. A card both sessions were on is closed
+at the broker by the copy as well once it closes, so it no longer stays open there until the original
+exits. What you typed goes to the copy too, so a drop you asked for before the copy was made still
+counts.
+
+An item the agent stops listing no longer stays open unnoticed. An item is known by its words, so one
+the agent rewords becomes a second item and the first stays open. Now the agent is asked to repeat an
+open item as written; one that three turns in a row end without is pointed out to it in the list it
+gets back; and it can close an item as a `duplicate` of another open item (`attention_item` with
+`duplicate_of`), which stays open and keeps what you agreed to. Nothing is closed by the count, and
+only you drop an item.
+
 ## 1.8.0 — 2026-12-23
 
 A wrap-up card follows its items. When the last one is settled the card closes by itself, recorded as

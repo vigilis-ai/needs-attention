@@ -127,8 +127,10 @@ export async function handle(event, input, env = process.env) {
     const { openLineOf, withoutOpenLine, itemsOfTurn } = await import('../hooks/detect.ts')
     // The turn's items are kept first, even when the turn goes on to take an answer or the lane is
     // paused (a pause keeps cards local; items never leave the machine).
+    // A turn that ends without the block is recorded too while the thread has open items: the store
+    // counts the turns an item went unnamed.
     const texts = itemsOn(s) ? openLineOf(text) : []
-    if (texts.length) {
+    if (texts.length || (itemsOn(s) && s.items)) {
       const open = run('items', { lane: l.lane, cwd: l.cwd })
       const res = run('items-raise', { lane: l.lane, token: l.token, session: l.session, cwd: l.cwd, ...itemsOfTurn(open.ok ? open.items : [], texts) })
       if (!res.ok) note(`open items not recorded: ${res.error}`)

@@ -8,10 +8,13 @@ import * as diag from './diag.ts'
 import { aq, dlog, ledger } from './store-client.ts'
 import { freshness, staleness } from './freshness.ts'
 
-export type EdgeHost = { lane: string; requests: NkRequest[]; left?: string[]; busy: boolean; onDelivered: () => void }
+export type EdgeHost = { lane: string; requests: NkRequest[]; left?: string[]; standIn?: { id: string; session: string }[]; busy: boolean; onDelivered: () => void }
 
 // Set by the sync from the profile and the store; read here and by the doctor.
-export const edgeState = { server: null as string | null, install: '', probeUrl: null as string | null, quietUntil: 0, lastPollAt: 0 }
+export const edgeState = { server: null as string | null, install: '', probeUrl: null as string | null, quietUntil: 0, lastPollAt: 0,
+  // Whether this broker takes calls for sessions that have ended (edges/README.md), as the sync says;
+  // and until when this session leaves them to another, after a call that failed.
+  standIn: false, standInQuietUntil: 0 }
 
 // The broker's marker for this conversation's position: its message count.
 export async function markerOf($: any): Promise<string | undefined> {
@@ -39,10 +42,17 @@ export function brokerOnly(tool: string, server: string | null = edgeState.serve
 }
 const LISTEN_MS = 20_000
 const LISTEN_SLOW_MS = 60_000
+const STAND_IN_LISTEN_MS = 60_000
+const STAND_IN_RETRY_MS = 600_000
 const RESEND_MS = 600_000
 let listening = false
 let lastListen = -Infinity
 let lastResend = -Infinity
+let lastStandIn = -Infinity
+let standingIn = false
+const STAND_IN_SESSIONS = 20 // in one call (edges/README.md)
+// Cards sent as a stand-in, so their closing is sent as one too.
+const stoodInFor = new Set<string>()
 // What the edge last did, for /needs-attention doctor. Times are this session's clock.
 export const edgeDiag = { publishAt: 0, published: 0, listenAt: 0, listens: 0, known: null as string[] | null, answers: 0, delivered: 0, stale: 0, errorAt: 0, error: '' }
 export const noteError = (now: number, err: unknown) => { edgeDiag.errorAt = now; edgeDiag.error = String(err).slice(0, 200); diag.note('broker-error', edgeDiag.error) }
@@ -158,7 +168,9 @@ export async function brokerPublish($: any, now: number, host: EdgeHost) {
   // Every ten minutes every open ask is sent again: mark them unsent rather than forget them, so
   // one that closes meanwhile is still known to have been sent.
   if (now - lastResend > RESEND_MS) { for (const id of pushed.keys()) pushed.set(id, ''); lastResend = now }
-  const mine = lastRequests.filter(r => r.origin_lane === lane && !r.local)
+  const isOwn = (r: NkRequest) => r.origin_lane === lane
+  const others = new Set((host.standIn ?? []).map(x => x.id))
+  const mine = lastRequests.filter(r => (isOwn(r) || others.has(r.id)) && !r.local)
   // updated_at: a wrap-up card's list shrinks without a new rev.
   const stamp = (r: NkRequest) => `${r.rev}:${r.state}:${r.updated_at}`
   const held = (id: string, s: string) => { const x = refused.get(id); return !!x && x.stamp === s && now < x.until }
@@ -167,6 +179,8 @@ export async function brokerPublish($: any, now: number, host: EdgeHost) {
   // send its final state from the store, once.
   // So does one the store says the broker still holds open: sent before a reload, or by a session
   // that has ended since.
+  // One this session stood in for that is still open has another sender now.
+  for (const id of pushed.keys()) if (lastRequests.some(r => r.id === id && !isOwn(r) && !others.has(id))) pushed.delete(id)
   const gone = [...new Set([...pushed.keys(), ...(host.left ?? [])])].filter(id => !mine.some(r => r.id === id) && !held(id, ''))
   if (!changed.length && !gone.length) return
   const out = await ledger($, 'broker-asks', { lane, ids: [...changed, ...gone] })
@@ -175,7 +189,9 @@ export async function brokerPublish($: any, now: number, host: EdgeHost) {
   for (const rec of out.records ?? []) {
     const id = [...changed, ...gone].find(i => rec.id.endsWith(`-${i}`))
     try {
-      await edgeCall($, 'edge_put_ask', { ask: rec })
+      const isOthers = !!id && (others.has(id) || stoodInFor.has(id) || (!mine.some(r => r.id === id) && !pushed.has(id)))
+      await edgeCall($, 'edge_put_ask', { ask: rec, ...(isOthers && edgeState.standIn ? { standIn: true } : {}) })
+      if (id && others.has(id)) stoodInFor.add(id)
       edgeDiag.publishAt = now
       edgeDiag.published++
       if (id) { sent.push({ id, state: rec.state }); refused.delete(id) }
@@ -196,7 +212,7 @@ export async function brokerPublish($: any, now: number, host: EdgeHost) {
     if (!id) continue
     const local = mine.find(r => r.id === id)
     if (local) pushed.set(id, stamp(local))
-    else pushed.delete(id)
+    else { pushed.delete(id); stoodInFor.delete(id) }
   }
   if (sent.length) await aq($, 'broker-sent', { sent })
   if (unreachable) throw unreachable
@@ -228,6 +244,32 @@ export async function brokerListen($: any, now: number, host: EdgeHost) {
     listening = false
   }
 }
+// For the wrap-up cards of ended sessions this session stands in for: once a minute for all of them,
+// busy or not, since an answer to one settles its items here and needs nothing from the session.
+export async function brokerStandIn($: any, now: number, host: EdgeHost) {
+  const cards = host.standIn ?? []
+  if (!edgeState.server || !edgeState.standIn || !cards.length || standingIn || net.offlineSince || now < edgeState.quietUntil) return
+  if (now - lastStandIn < STAND_IN_LISTEN_MS) return
+  lastStandIn = now
+  standingIn = true
+  try {
+    const sessions = [...new Set(cards.map(c => c.session))]
+    for (let i = 0; i < sessions.length; i += STAND_IN_SESSIONS) {
+      const sessionIds = sessions.slice(i, i + STAND_IN_SESSIONS)
+      const res = await edgeCall($, 'edge_answers', { sessionIds, standIn: true })
+      if (Array.isArray(res?.known)) for (const c of cards) if (sessionIds.includes(c.session) && !res.known.includes(`na-${edgeState.install}-${c.id}`)) pushed.delete(c.id)
+      for (const a of res?.answers ?? []) await applyBrokerAnswer($, a, host, true)
+    }
+  } catch (err) {
+    if (isNetworkFailure(err)) return brokerFailed($, now, err, 'check for ended sessions')
+    // This session cannot do it: stop asking for a while, so another takes over. Its own cards go on.
+    edgeState.standInQuietUntil = now + STAND_IN_RETRY_MS
+    noteError(now, err)
+    dlog($, `needs-attention: broker check for ended sessions failed, left to another session: ${String(err).slice(0, 160)}`)
+  } finally {
+    standingIn = false
+  }
+}
 // Fits while the ask is still open here. Typing into the session closes its turn-end cards
 // locally ('answered-here') and moves them on at the broker, so that is what makes an answer
 // stale. The message count is not compared: a restart or resume reads the conversation back with
@@ -235,7 +277,7 @@ export async function brokerListen($: any, now: number, host: EdgeHost) {
 export function brokerAnswerFits(r: NkRequest | undefined) {
   return !!r && (r.state === 'awaiting_human' || r.state === 'deferred')
 }
-export async function applyBrokerAnswer($: any, a: any, host: EdgeHost) {
+export async function applyBrokerAnswer($: any, a: any, host: EdgeHost, isStandIn = false) {
   const { requests: lastRequests } = host
   const localId = String(a.askId ?? '').slice(`na-${edgeState.install}-`.length)
   const r = lastRequests.find(x => x.id === localId)
@@ -246,6 +288,6 @@ export async function applyBrokerAnswer($: any, a: any, host: EdgeHost) {
     if (res.ok) result = 'delivered'
   }
   edgeDiag[result]++
-  await edgeCall($, 'edge_ack', { answerId: a.answerId, result, ...withMarker(marker) }).catch(() => {})
+  await edgeCall($, 'edge_ack', { answerId: a.answerId, result, ...(isStandIn ? { standIn: true } : withMarker(marker)) }).catch(() => {})
   if (result === 'delivered') host.onDelivered()
 }

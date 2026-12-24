@@ -34,6 +34,8 @@ A **Gap** has at least one sample showing what is missed today (`items` and `gap
 
 S14: a lane belongs to a session id, and the copy gets a lane of its own. The mod keeps the conversation's lane and session with the conversation, so the copy finds them when it starts and joins the open cards of the session it came from. Both sessions then show those cards, and an answer in either closes them. Claude Code does not say whether a copy was sent to the background or branched, so both are handled the same way. A resume inside a running process (`/resume`) is not covered yet.
 
+Open items go to the copy, where the work goes on, and so does what the person typed, so a drop they asked for before the copy was made can still be checked. A wrap-up card goes with its items: once everything it still lists is in the copy, the card is the copy's alone. Its title names the copy, the copy sends it to the broker and takes its answer, and the session it left is off it. The original of a conversation sent to the background keeps running and keeps its lane, but can no longer reach a broker, so a card left with it showed an old list there and an answer given there was never collected. A card already answered stays with both until its answer arrives. One card for several ended sessions moves only when no other session still has an item on it. Each sync puts right a card that an older version left behind. Other cards a copy joins stay with both sessions. Once one closes, either session closes it at the broker; while it is open, a broker hears of changes to it only from the original.
+
 ## Rules the cards follow
 
 - **An answer closes one card**, the question the person was looking at. Older ones are set aside, and no later reply closes them by accident.
@@ -77,15 +79,17 @@ Items outnumber decisions, so a card each would bury the decisions. They would g
 
 **Getting on the list.** The agent ends a turn with its open items in a fixed form; the hooks read it, as they read the decision block (Closing blocks, below).
 
-**Getting off it.** Every item ends in a named state: done, answered, filed (with its id), moved to another session, or dropped by the person. Silence and session end never close one.
+**Getting off it.** Every item ends in a named state: done, answered, filed (with its id), moved to another session, dropped by the person, or a duplicate of another item that stays open. Silence and session end never close one, and neither does the agent no longer naming it: the list the store keeps is the record, not the last closing block.
 
 **Grooming.** Nobody should have to remember to look:
 
 1. **The agent, each turn.** It gets the list back with the person's message, and marks what that message or its own work settled. The agent may mark an item done or filed. Only the person drops one. When they say so in chat, the agent passes it on with their exact words (`attention_item`, `dropped` with `quote`). The store checks that they typed those words in that session since the item was raised, and records the drop as the person's, given in chat. To check, it keeps what is typed while the session has open items, on this machine only, for at most a day. In Codex this needs the hooks trusted.
+
+   An item is known from turn to turn by its words. The agent is asked to repeat an open item as written; reworded far enough, it is taken for a new one and the old one stays open with nobody naming it. Two things keep that from lasting. The store counts the turns that end without naming an open item, also turns with no block at all, and from the third the list given back marks it ("not listed at the end of your last 3 turns") and says what to do: list it again, mark it done or filed, or close it as a duplicate. And the agent may close an item as a `duplicate` of another open item of its session (`duplicate_of`), which stays open and takes what the person agreed to for the one that closes. It cannot close one against an item that is already settled, so no work leaves the list this way. The count closes nothing.
 2. **The person, when a session wraps up or goes quiet.** One card for the whole list, never one per item: "4 open items left in web", with the agent's proposal for each (do now, file, drop). One press accepts them all. The agent starts each item with its proposal (Do, File, Drop), so the card needs no extra turn. The card comes when the session ends, or when its items have gone 30 minutes without anything typed and it is not mid-turn. Any running session checks, so a Codex session, or one that crashed, is covered too.
 3. **A digest across sessions.** Items whose session is gone come back as one card per folder, oldest first. Until then the pane and the status line show only a count.
 
-**When its items are settled first.** The card follows its items, in the same step that settles them. While some are open it lists only those, with the right count. When the last one is settled it closes by itself, whoever settled it, for every session on it, deferred or not, and with `open_items` since switched off. Its state is `resolved` and each session's outcome `settled`, with a note of how they ended ("its items were settled: 3 done, 1 filed"). The ledger, which takes a fixed set of outcomes, gets `withdrawn` with the attr `closed_by: items-settled`. `attention_item` answers with what became of the card (closed, or how many items it still waits on) and how many items the session has open, so an agent does not report that nothing is open while a card waits. Each sync also puts right a card that no longer matches its items, as one left by a session still running an older version.
+**When its items are settled first.** The card follows its items, in the same step that settles them. While some are open it lists only those, with the right count. When the last one is settled it closes by itself, whoever settled it, for every session on it, deferred or not, and with `open_items` since switched off. Its state is `resolved` and each session's outcome `settled`, with a note of how they ended ("its items were settled: 3 done, 1 filed, 2 duplicate"). The ledger, which takes a fixed set of outcomes, gets `withdrawn` with the attr `closed_by: items-settled`. `attention_item` answers with what became of the card (closed, or how many items it still waits on) and how many items the session has open, so an agent does not report that nothing is open while a card waits. Each sync also puts right a card that no longer matches its items, as one left by a session still running an older version.
 
 | Order of events | What happens |
 |---|---|
@@ -94,6 +98,8 @@ Items outnumber decisions, so a card each would bury the decisions. They would g
 | The last item is settled, then the person answers | Refused, saying why. A reply being written keeps its card for up to five minutes, and its words are shown back |
 | The agent changes a proposal while the card waits | Accepting applies the proposal the card showed |
 | An item is settled, then raised again | A new item, which goes on a new card; the closed card stays closed |
+| The agent closes the card's last item as a duplicate of one not on it | The card closes; the item kept comes on a card of its own after the quiet half hour |
+| The conversation is copied while the card waits | The card goes to the copy with its items (S14) |
 
 **Answering the card.** "Accept the proposals" drops the items proposed for dropping, and marks the rest agreed. "Keep them all open" changes nothing. A reply settles items one by one: `drop it-1a2b3c, done it-4d5e6f, file it-7a8b9c`. A live session gets the answer and does the agreed items; agreed items of a session that has ended go to the next session in that folder. Items a reply passes over stay on the list and come back on a card after another quiet half hour. An item already on a card otherwise goes on a new one only once a later turn has touched it, or, when the person kept it open and nothing has touched it since, after a week.
 
@@ -105,14 +111,14 @@ An item that blocks work, or carries a date or a risk to customers, becomes a de
 |---|---|---|
 | `world/` | Names the kinds of work a card links to | The same links, read the same way. An item takes its session's links when it names none. A digest carries the links of every item in it, and a filed item links to what it was filed as |
 | `sinks/` | One record per card, sent again as it changes | One record per item, under its own id, sent again as it changes. A wrap-up or digest is a card with its own record; each item names the last one that raised it, so nothing is counted twice |
-| `edges/` | Carries cards to a broker, and answers back | Carries the wrap-up and digest cards, so they can be answered from anywhere. Single items stay on the machine, as counts |
+| `edges/` | Carries cards to a broker, and answers back | Carries the wrap-up and digest cards, so they can be answered from anywhere, also after their session has ended when the broker takes that (`edges/README.md`). Single items stay on the machine, as counts |
 
 An item's record holds labels, ids and times, never its words:
 
 - **Times:** raised, first shown to the person, settled.
-- **How it ended:** done, answered, filed, moved or dropped; or still open.
+- **How it ended:** done, answered, filed, moved, dropped or duplicate (with the item it repeated); or still open.
 - **Who settled it:** the agent or the person, and where (session, wrap-up, digest).
-- **How it traveled:** how many turns it was carried, and how often it was raised again.
+- **How it traveled:** how many turns it was carried, how often it was raised again, and how many turns in a row ended without naming it.
 
 That answers: what is still open and for how long, by repo, domain or linked work; how long items take to be seen, and then settled; how many the agent cleared without a person; how many only the digest caught, which measures what the earlier steps miss.
 

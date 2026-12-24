@@ -157,8 +157,95 @@ test('a wrap-up card whose list shrank is sent again, though its rev is the same
   expect(f.http.filter(h => h.tool === 'edge_put_ask').length).toBe(2)
 })
 
+// A wrap-up card goes to the copy of a conversation with its items (the store moves it): the copy,
+// here lane web, sends it and collects its answer, and the session it left sends it no more.
+const moved = (at: string) => card({ id: 'nk-w', source: 'wrap-up', marker: 'c:nk-w', updated_at: at })
+test('a wrap-up card that moved to this session is sent by it, and its answer collected', async ($, on) => {
+  const cards = [card({ id: 'nk-w', source: 'wrap-up', marker: 'c:nk-w', origin_lane: 'web-old', lanes: [{ ...card().lanes[0], lane: 'web-old' }, card().lanes[0]] })]
+  const f = fixture(on, { cards, answers: [] as any[] })
+  await start($, f)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask')).toEqual([])
+  expect(f.http.filter(h => h.tool === 'edge_answers')).toEqual([])
+  cards[0] = moved('2026-11-20T10:00:05Z')
+  await f.clock.advance(2000)
+  await f.clock.advance(2000)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask').map(h => h.args.ask.id)).toEqual(['na-abcd1234-nk-w'])
+  await f.clock.advance(20000)
+  expect(f.http.find(h => h.tool === 'edge_answers')?.args).toMatchObject({ sessionId: 'sess' })
+})
+
+test('the session a wrap-up card left stops sending it, and does not send it as closed', async ($, on) => {
+  const cards = [moved('2026-11-20T10:00:00Z')]
+  const f = fixture(on, { cards })
+  await start($, f)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask').length).toBe(1)
+  cards[0] = card({ id: 'nk-w', source: 'wrap-up', marker: 'c:nk-w', origin_lane: 'copy', title: 'Moved', updated_at: '2026-11-20T10:00:05Z', lanes: [{ ...card().lanes[0], lane: 'copy' }] })
+  await f.clock.advance(2000)
+  await f.clock.advance(2000)
+  await f.clock.advance(600_000)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask').length).toBe(1)
+})
+
 test('a card another session left open at the broker is closed there', async ($, on) => {
   const f = fixture(on, { cards: [], left: ['nk-old'] })
   await start($, f)
   expect(f.http.find(h => h.tool === 'edge_put_ask')?.args.ask.id).toBe('na-abcd1234-nk-old')
+})
+
+// A wrap-up card of a session that has ended: another running session sends it and collects its answer.
+const orphan = () => card({ id: 'nk-w', source: 'wrap-up', origin_lane: 'ended', marker: 'c:nk-w', options: ['Accept the proposals', 'Keep them all open'] })
+const standing = { standIn: [{ id: 'nk-w', session: 'sess-ended' }] }
+
+test('a session stands in for an ended one: it sends the card, and applies and acks the answer', async ($, on) => {
+  const cards = [orphan()], standIn = [...standing.standIn]
+  const f = fixture(on, { cards, standIn, answers: [{ answerId: 'ans9', askId: 'na-abcd1234-nk-w', marker: 'c:nk-w', response: 'reply', text: 'Accept the proposals', via: 'duet' }] })
+  await start($, f)
+  await f.clock.advance(2000)
+  const put = f.http.find(h => h.tool === 'edge_put_ask')
+  expect(put?.args.ask.id).toBe('na-abcd1234-nk-w')
+  expect(put?.args.standIn).toBe(true)
+  expect(f.http.filter(h => h.tool === 'edge_answers').map(h => h.args)).toEqual([{ sessionIds: ['sess-ended'], standIn: true }])
+  expect(f.cmds('respond')).toEqual([{ id: 'nk-w', rev: 3, response: 'reply', text: 'Accept the proposals', via: 'duet' }])
+  expect(f.http.find(h => h.tool === 'edge_ack')?.args).toEqual({ answerId: 'ans9', result: 'delivered', standIn: true })
+  // Once a minute, not at every sync.
+  for (let i = 0; i < 20; i++) await f.clock.advance(2000)
+  expect(f.http.filter(h => h.tool === 'edge_answers').length).toBe(1)
+  for (let i = 0; i < 12; i++) await f.clock.advance(2000)
+  expect(f.http.filter(h => h.tool === 'edge_answers').length).toBe(2)
+  // Its closing is sent as a stand-in too.
+  cards.splice(0)
+  standIn.splice(0)
+  f.http.splice(0)
+  await f.clock.advance(2000)
+  await f.clock.advance(2000)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask').map(h => h.args.standIn)).toEqual([true])
+})
+
+test('more ended sessions than one call takes are asked for in several', async ($, on) => {
+  const n = [...Array(25).keys()]
+  const f = fixture(on, { cards: n.map(i => ({ ...orphan(), id: `nk-w${i}` })), standIn: n.map(i => ({ id: `nk-w${i}`, session: `sess-ended-${i}` })) })
+  await start($, f)
+  await f.clock.advance(2000)
+  expect(f.http.filter(h => h.tool === 'edge_answers').map(h => h.args.sessionIds.length)).toEqual([20, 5])
+})
+
+test('a broker that does not take such calls gets none', async ($, on) => {
+  const f = fixture(on, { cards: [orphan(), card()], left: ['nk-old'] })
+  await start($, f)
+  await f.clock.advance(2000)
+  const puts = f.http.filter(h => h.tool === 'edge_put_ask').map(h => h.args)
+  expect(new Set(puts.map(p => p.ask.id))).toEqual(new Set(['na-abcd1234-nk-b', 'na-abcd1234-nk-old']))
+  expect(puts.some(p => 'standIn' in p)).toBe(false)
+})
+
+test('a session whose own cards it sends does not flag them, and one that cannot check for ended sessions stops asking to', async ($, on) => {
+  const f = fixture(on, { cards: [orphan(), card()], ...standing, refuseStandIn: true })
+  await start($, f)
+  await f.clock.advance(2000)
+  expect(f.http.find(h => h.tool === 'edge_put_ask' && h.args.ask.id.endsWith('nk-b'))?.args.standIn).toBeUndefined()
+  for (let i = 0; i < 40; i++) await f.clock.advance(2000)
+  expect('stand_in' in f.cmds('sync').at(-1)).toBe(false)
+  expect(f.http.filter(h => h.tool === 'edge_answers' && h.args.standIn).length).toBe(1)
+  // Its own cards are checked every 20 s all along.
+  expect(f.http.filter(h => h.tool === 'edge_answers' && !h.args.standIn).length >= 4).toBe(true)
 })
