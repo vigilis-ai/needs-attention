@@ -554,12 +554,15 @@ function carriedFrom(db, id, lane) {
 // copy then sends it to the broker and collects its answer, and the card closes on the copy's word
 // alone: before, an answer at the broker was never collected, and one from the pane left the card
 // answered for good, waiting on the original. Only to that conversation's own copy, never to another
-// session that shares the card. The lane it left is off the card.
+// session that shares the card, and to a copy that is running before one that has ended. The lane it
+// left is off the card.
 // check: only say whether it would move, without writing.
 function handOver(db, id, { check = false } = {}) {
   const r = id ? getReq(db, id) : null
   if (!r || r.kind === 'approval' || ['resolved', 'superseded', 'withdrawn'].includes(r.state) || !isParked(db, r.origin_lane)) return false
-  const copy = reqLanes(db, id).find(l => l.lane !== r.origin_lane && !isParked(db, l.lane) && carriedFrom(db, id, l.lane) === r.origin_lane)
+  const copies = reqLanes(db, id).filter(l => l.lane !== r.origin_lane && !isParked(db, l.lane) && carriedFrom(db, id, l.lane) === r.origin_lane)
+  // One that is running, before one that has ended; of several alike, the one that joined last.
+  const copy = copies.findLast(l => laneOwner(db, l.lane)) ?? copies.at(-1)
   if (!copy) return false
   if (check) return true
   db.prepare('UPDATE requests SET origin_lane = ?, updated_at = ? WHERE id = ?').run(copy.lane, now(), id)

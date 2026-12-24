@@ -112,6 +112,9 @@ test('a delivery refused for want of a session is reported to the store, until o
   expect(parked().some(Boolean)).toBe(false)
   for (let i = 0; i < 18; i++) await clock.advance(2000)
   expect(parked().at(-1)).toBe(true)
+  // The doctor says so, broker or none.
+  const r: any = await ($ as any).command.run({ command: 'needs-attention', args: 'doctor' })
+  expect(r.text).toContain('No session')
   for (let i = 0; i < 6; i++) await clock.advance(2000)
   expect(h.isAcked()).toBe(true)
   await clock.advance(2000)

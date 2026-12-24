@@ -226,6 +226,29 @@ test('only a process that says it has no session hands over: a lapsed lease, as 
   assert.deepEqual([card(id).origin_lane, card(mine).origin_lane], ['copy', 'web'])
 })
 
+test('of two copies of the conversation, the card goes to the one still running, not to one that has ended', async () => {
+  const id = copied()
+  sync('copy2')
+  aq('carry', { lane: 'copy2', token: 't-copy2', session: 's-copy2', cwd: '/w', from_lane: 'web', from_session: 's-web' })
+  const { DatabaseSync } = await import('node:sqlite')
+  const stale = lane => { const d = new DatabaseSync(db); d.prepare('UPDATE lanes SET last_seen = ? WHERE lane = ?').run(new Date(Date.now() - 36e5).toISOString(), lane); d.close() }
+  stale('copy')
+  sync('web', { parked: true })
+  assert.deepEqual(shape(id), ['copy2', 'awaiting_human', ['copy', 'copy2']])
+})
+
+test('with no copy running, the card goes to the one that joined last', async () => {
+  const id = copied()
+  sync('copy2')
+  aq('carry', { lane: 'copy2', token: 't-copy2', session: 's-copy2', cwd: '/w', from_lane: 'web', from_session: 's-web' })
+  const { DatabaseSync } = await import('node:sqlite')
+  const d = new DatabaseSync(db)
+  d.prepare("UPDATE lanes SET last_seen = ? WHERE lane IN ('copy', 'copy2')").run(new Date(Date.now() - 36e5).toISOString())
+  d.close()
+  sync('web', { parked: true })
+  assert.equal(card(id).origin_lane, 'copy2')
+})
+
 test('a card goes only to the copy of that conversation, never to another session that shares it', () => {
   sync('web')
   const SHARED = { kind: 'action', title: 'Sign in again', ask: 'Sign in again in your own terminal.', blocked: 'the deploy', continues: 'tests', defer_consequence: 'the deploy waits', dedupe_key: 'sso:demo', verify_command: 'aws sts get-caller-identity --profile demo' }

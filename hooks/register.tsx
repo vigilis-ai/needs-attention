@@ -1062,6 +1062,8 @@ async function doctorChecks($: any, opts: { roundtrip?: boolean } = {}) {
     detail: `${describeEvery(every)} · last ${ago(now, lastSyncAt)} · lane owner ${isOwner ? 'yes' : 'no'} · ${open.length} open of ${mine.length} here`,
     next: 'the local store is not being read; restart this session, and if it stays, run /needs-attention doctor again and send the output to the mod owner',
   })
+  // Before the broker rows: a process finds this out from a refused delivery too, with no broker set.
+  if (edgeState.noSession) rows.push({ state: 'warn', label: 'No session', detail: 'this process has no session: its conversation goes on in another one, which has its cards', next: 'answer and work in that session; this window can be closed' })
   if (!edgeState.server) {
     rows.push({ state: 'info', label: 'Broker', detail: 'off: add "broker": "<connector name as /mcp lists it>" to profile.json to turn it on' })
     return { text: renderDoctor(identity, rows) }
@@ -1092,7 +1094,6 @@ async function doctorChecks($: any, opts: { roundtrip?: boolean } = {}) {
     else if (isAuthFailure(edgeDiag.error)) rows.push({ state: 'fail', label: 'Last error', detail: `${ago(now, edgeDiag.errorAt)}: ${what}`, next: `/mcp → "${edgeState.server}" → sign in again` })
     else rows.push({ state: 'fail', label: 'Last error', detail: `${ago(now, edgeDiag.errorAt)}: ${what}`, next: 'run /needs-attention doctor --roundtrip to find the step that fails, and send the output to the mod owner' })
   }
-  if (edgeState.noSession) rows.push({ state: 'warn', label: 'No session', detail: 'this process has no session: its conversation goes on in another one, which has its cards', next: 'answer and work in that session; this window can be closed' })
   if (edgeState.quietUntil > now) rows.push({ state: 'fixed', label: 'Backing off', detail: `next try in ${span(edgeState.quietUntil - now)}` })
   for (const r of open) {
     const id = `na-${edgeState.install}-${r.id}`
