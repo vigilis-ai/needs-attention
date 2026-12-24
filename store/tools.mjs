@@ -108,6 +108,61 @@ export const itemsText = (items, lane) => items.length
 export const AUTH_FAILURE =
   /ExpiredToken|RequestExpired|security token included in the request is (expired|invalid)|InvalidClientTokenId|SSO session[^\n]*(expired|invalid)|Token has expired|MFA (session|token)[^\n]*(expired|required)|UnrecognizedClientException/i
 export const AUTH_HINT =
-  'needs-attention: this failure looks like an expired or missing credential. If it blocks your task, publish an action request now with ' +
-  'attention_publish (dedupe_key like "aws-mfa:<profile>", verify_command = the one read-only command that failed), ask the user to refresh it in ' +
-  'their own terminal (never ask for codes), then continue independent work instead of retrying.'
+  'Needs Attention: this command reported an expired or missing credential. If you need the credential to proceed, call attention_publish ' +
+  'as your next tool call, before investigating workarounds or moving on. Ask the user to refresh in their own terminal and provide one read-only ' +
+  'verify_command such as aws sts get-caller-identity for the affected profile. Continue only independent work the user already requested. ' +
+  'If nothing can proceed, tell the user what is blocked and yield the turn.'
+
+// AWS can print this error even when a shell pipeline or a following command exits successfully.
+// Match the CLI/SDK diagnostic itself, never a bare error name printed by an arbitrary command.
+const AWS_CREDENTIAL_ERROR =
+  /^\s*(?:aws: \[ERROR\]: |botocore\.exceptions\.ClientError: )?An error occurred \((?:ExpiredToken(?:Exception)?|InvalidClientTokenId|UnrecognizedClientException)\) when calling the [\w-]+ operation\b|^\s*Error loading SSO Token: (?:Token (?:has expired and refresh failed|for .+ does not exist))/im
+
+// A script can catch an AWS SDK exception and report it as JSON while exiting successfully.
+// This is enough to alert the agent, but only the CLI diagnostic can trigger automatic posting.
+const AWS_JSON_ERROR = /(?:^|[{,])\s*"message"\s*:\s*"[^"\r\n]*\b(?:ExpiredToken(?:Exception)?|InvalidClientTokenId|UnrecognizedClientException)\b/im
+export const authFailureReported = (output, failed) =>
+  AWS_CREDENTIAL_ERROR.test(output) || AWS_JSON_ERROR.test(output) || (failed && AUTH_FAILURE.test(output))
+
+// A single AWS invocation, optionally with common output-only shell filters. A compound command
+// can print a real AWS error too, but it can be ambiguous which credential it used.
+const AWS_COMMAND = /^aws[ \t]+((?:[^\s'"\x60$;&|<>()#\\]|'[^'\r\n]*'|"[^"\r\n\x60$\\]*"|[ \t])+?)(?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*(?:head|tail)(?:[ \t]+(?:-n[ \t]+)?-?\d+)?)?$/
+const PROFILE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
+
+export function awsCredentialAction(command, output, lane) {
+  if (!AWS_CREDENTIAL_ERROR.test(output)) return null
+  const match = String(command ?? '').trim().match(AWS_COMMAND)
+  if (!match) return null
+  const args = (match[1].match(/(?:[^\s'"]|'[^']*'|"[^"]*")+/g) ?? [])
+    .map(arg => arg.replace(/'([^']*)'|"([^"]*)"/g, (_, single, double) => single ?? double))
+  const profiles = args.flatMap((arg, index) => {
+    if (arg === '--profile') return [args[index + 1] ?? '']
+    return arg.startsWith('--profile=') ? [arg.slice('--profile='.length)] : []
+  })
+  if (profiles.length > 1 || args.some(arg => /^--(?:endpoint-url|no-sign-request)(?:=|$)/.test(arg))) return null
+  const profile = profiles[0]
+  if (profile !== undefined && !PROFILE_NAME.test(profile)) return null
+  const label = profile ? `AWS profile "${profile}"` : 'the AWS credentials used by this session'
+  const check = `aws sts get-caller-identity${profile ? ` --profile ${profile}` : ''}`
+  return {
+    kind: 'action',
+    title: profile ? `Refresh AWS credentials for ${profile}` : 'Refresh AWS credentials',
+    ask: `Refresh ${label} in your own terminal using your usual MFA or SSO sign-in, then choose Done.`,
+    blocked: 'Work that needs these AWS credentials',
+    continues: 'Requested work that can proceed without AWS',
+    defer_consequence: 'Work that needs these credentials stays blocked.',
+    dedupe_key: `aws-credentials:${lane}:${profile ?? ''}`,
+    verify_command: check,
+    domain: 'release-ops',
+  }
+}
+
+export function openActionForCheck(requests, lane, check) {
+  return requests.find(r => r.kind === 'action' && r.state !== 'superseded' &&
+    r.lanes.some(l => l.lane === lane && l.outcome === 'open' && l.verify_command === check))
+}
+
+export function credentialCardHint(id) {
+  return `Needs Attention: action card ${id} is open for this AWS credential failure. Keep the AWS-dependent work paused. ` +
+    'Continue only independent work the user already requested. Yield if nothing can proceed. When they respond, rerun the check before resuming AWS-dependent work.'
+}

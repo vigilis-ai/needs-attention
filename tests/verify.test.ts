@@ -13,7 +13,7 @@ function harness(on: any, bash: { isError?: boolean; result?: Record<string, unk
     if (cmd === 'sync') return ok({ ok: true, owner: true, now: '2026-11-10T00:00:00Z', requests: [], pending: [], watch: [{ id: 'nk-v', verify_command: CHECK }] })
     return ok({ ok: true, matched: [] })
   })
-  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, ...(bash.result ?? {}) }, ...(bash.isError ? { isError: true } : {}) }))
+  on('tool.run', { tool: 'Bash' }, () => ({ result: { stdout: '', stderr: '', interrupted: false, ...(bash.result ?? {}) }, ...(bash.isError ? { isError: true } : {}) }))
   on('session.id', () => ({ value: 's-test' }))
   on('env.get', (_: any, e: any) => ({ value: e.name === 'AQ_LANE' ? 'lane-v' : undefined }))
   on('tool.register', (_: any, e: any) => ({ value: { tool: `mcp__needs-attention__${e.name}` } }))

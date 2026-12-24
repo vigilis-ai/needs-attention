@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.10.0 — 2026-12-24
+
+With automatic cards enabled, a clear AWS credential failure raises a refresh card when the
+command returns, even if a shell pipeline reports success. If a script reports a credential
+failure and the affected credentials are unclear, the agent is prompted to publish before doing
+other work. After you choose Done, the running session gets your answer and checks its AWS identity.
+
+Codex can receive an answer after any supported tool call, including a file edit or an MCP call.
+
 ## 1.9.1 — 2026-12-24
 
 A conversation sent to the background takes its open cards with it. The original process keeps

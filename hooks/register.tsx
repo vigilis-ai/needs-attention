@@ -22,7 +22,7 @@ import type { NkRequest, NkSnapshot, NkLane } from '../types'
 import { endingTail, leftNote, itemsOfTurn, missedCardOf, openLineOf, parseBriefLine, withoutOpenLine, replacedBy, settledBy, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
 import type { TurnEndCard } from './detect.ts'
 import * as trace from './trace.ts'
-import { AUTH_FAILURE, AUTH_HINT, briefPrompt, publishSchema, itemsPrompt, itemsText, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tools.mjs'
+import { AUTH_HINT, authFailureReported, awsCredentialAction, credentialCardHint, openActionForCheck, briefPrompt, publishSchema, itemsPrompt, itemsText, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tools.mjs'
 import { edge as EDGE } from '../edges/active.mjs'
 import * as diag from './diag.ts'
 import { dismissNote, matchDismiss, parseDismissArgs } from './dismiss.ts'
@@ -1298,7 +1298,7 @@ async function wake($: any) {
       name: 'attention_publish',
       isDeferred: false,
       description:
-        `Publish a genuine human dependency to the user's "Needs Attention" queue, as soon as you discover it, then keep doing independent work. ` +
+        `Publish a genuine human dependency to the user's "Needs Attention" queue as soon as you discover it, before attempting workarounds or changing tasks. ` +
         `Use it only for something the user must do or decide (expired MFA/SSO, a product decision); approval cards are disabled pending participant binding. ` +
         `Do not use it for external waits nobody can act on (e.g. app store review). Never ask for secrets or codes. ` +
         `Use dedupe_key for blockers other lanes may share. Responses arrive later as a message starting "[needs-attention <id> rev N…]". ` +
@@ -1894,20 +1894,23 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+  on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
     if (dormant) return next(e)
     const r: any = await next(e)
     trace.count('Bash results inspected')
     if (r.deny !== undefined) return r
     const failed = r.isError === true
     const cmd = normalize(e.command)
-    if (isOwner && watch.some(w => w.verify_command === cmd)) {
-      const res = r.result ?? {}
-      // The Bash result is the check's own exit status only for a foreground run
-      // that finished by itself, with no reinterpreted exit code.
-      const ranToCompletion =
-        (e as any).run_in_background !== true && !res.backgroundTaskId && !res.interrupted && !res.timedOutAfterMs &&
-        !res.returnCodeInterpretation && !res.backgroundedByUser && !res.backgroundedToDeliverMessage && !res.backgroundedByTurnAbort
+    const res = r.result ?? {}
+    const ranToCompletion =
+      (e as any).run_in_background !== true && !res.backgroundTaskId && !res.interrupted && !res.timedOutAfterMs &&
+      !res.returnCodeInterpretation && !res.backgroundedByUser && !res.backgroundedToDeliverMessage && !res.backgroundedByTurnAbort
+    // A fast recheck can finish before the poll after delivery refreshes watch.
+    // The store still requires an acknowledged delivery before giving credit.
+    const actionForCommand = isOwner && openActionForCheck(lastRequests, lane, cmd)
+    const verifiesCard = isOwner && (watch.some(w => w.verify_command === cmd) ||
+      (actionForCommand && (actionForCommand.response === 'done' || actionForCommand.response === 'reply')))
+    if (verifiesCard) {
       if (ranToCompletion) {
         // Only the command and whether it succeeded are recorded; never its output.
         await aq($, 'observe', { lane, token, command: cmd, ok: !failed })
@@ -1916,10 +1919,21 @@ export const register: Register = on => {
         dlog($, `needs-attention: ${cmd} did not run to completion in the foreground; not counted as a check`)
       }
     }
-    if (failed && AUTH_FAILURE.test(String(r.text ?? ''))) {
-      return { ...r, context: [...(r.context ?? []), AUTH_HINT] }
+    if (!ranToCompletion || verifiesCard || paused) return r
+    const output = [res.stderr, res.stdout, r.text].filter(x => typeof x === 'string').join('\n')
+    if (!authFailureReported(output, failed)) return r
+    const action = isOwner && autoCards ? awsCredentialAction(e.command, output, lane) : null
+    let hint = AUTH_HINT
+    if (action) {
+      const existing = openActionForCheck(lastRequests, lane, action.verify_command)
+      const posted = existing ?? await aq($, 'publish', { ...action, lane, token, session: await $.session.id(), cwd, marker: await markerOf($) })
+      if (existing || posted.ok) {
+        publishedThisTurn = true
+        hint = credentialCardHint(posted.id)
+        kick($)
+      }
     }
-    return r
+    return { ...r, context: [...(r.context ?? []), hint] }
   }).catch(($, e, next) => next(e))
 
   on('tool.run', { tool: 'mcp__needs-attention__attention_publish' }, async ($, e) => {
@@ -1929,7 +1943,7 @@ export const register: Register = on => {
     if (res.ok) $.ui.toast(`Needs Attention ${res.deduped ? '(joined existing)' : 'published'}: ${res.id}`)
     if (res.ok) publishedThisTurn = true
     return toolResult($, res.ok
-      ? { ...res, next: 'Continue independent work now. Do not wait or poll; the response will arrive as a [needs-attention …] message.' }
+      ? { ...res, next: 'Continue independent work now if it is already part of the request. Keep the blocked work paused. If nothing can proceed, yield the turn. The reply arrives as a [needs-attention …] message.' }
       : res)
   }).catch(() => ({ result: JSON.stringify({ ok: false, error: 'Needs Attention store failed; tell the user directly in your reply' }) }))
 
