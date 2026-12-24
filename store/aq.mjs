@@ -86,7 +86,7 @@ function enableWal(db, budgetMs = 15000) {
 
 // Bump with every change to the tables or migrations below. A store already at this version (or a
 // newer one, written by a newer copy of the mod) skips the schema check and its write lock.
-export const SCHEMA_VERSION = 4
+export const SCHEMA_VERSION = 5
 
 // Every session starts a store process every few seconds. node:sqlite has no
 // SQLITE_FCNTL_PERSIST_WAL, so the last connection to close checkpointed the WAL and deleted
@@ -184,6 +184,10 @@ export function open(path = dataPaths().db, { readOnly = false } = {}) {
     db.exec('CREATE TABLE IF NOT EXISTS broker_sent (request_id TEXT PRIMARY KEY, sent_at TEXT NOT NULL)')
     // The one session that stands in at the broker for those that have ended (4), until its lease runs out.
     db.exec('CREATE TABLE IF NOT EXISTS stand_in (id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL, until TEXT NOT NULL)')
+    // Open items (5). unlisted: how many turns in a row ended without the agent naming the item, so
+    // one it stopped naming is pointed out to it. duplicate_of: the open item it was closed as
+    // repeating, when the agent named the same work twice in other words.
+    add('items', 'unlisted', 'INTEGER DEFAULT 0'); add('items', 'duplicate_of')
     if (Number(db.prepare('PRAGMA user_version').get().user_version) < SCHEMA_VERSION) db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
   })
   return db
@@ -478,7 +482,9 @@ const listedOn = ask => new Map(String(ask).split('\n').map(l => l.match(ITEM_LI
 
 const isWaiting = r => r.state === 'awaiting_human' || r.state === 'deferred'
 const wrapupItems = (db, id) => db.prepare('SELECT * FROM items WHERE wrapup_id = ? ORDER BY raised_at').all(id)
-const countOf = items => ['done', 'filed', 'dropped'].map(s => [items.filter(i => i.state === s).length, s]).filter(([n]) => n).map(([n, s]) => `${n} ${s}`).join(', ')
+// The states an item ends in. duplicate: the agent named the same work twice; the other item stays open.
+const ITEM_ENDS = ['done', 'filed', 'dropped', 'duplicate']
+const countOf = items => ITEM_ENDS.map(s => [items.filter(i => i.state === s).length, s]).filter(([n]) => n).map(([n, s]) => `${n} ${s}`).join(', ')
 
 // Bring a waiting wrap-up card in line with its items: it lists only those still open, and closes
 // once none is. An answered card is left alone: its answer still has to reach the session, and
@@ -498,7 +504,7 @@ function refreshWrapup(db, id, { check = false } = {}) {
     db.prepare('UPDATE requests SET note = ?, rev = rev + 1, updated_at = ? WHERE id = ?').run(note, t, id)
     db.prepare(`UPDATE request_lanes SET outcome = 'settled', outcome_at = ?, delivery = 'none', ${NO_RECHECK}
                 WHERE request_id = ? AND (outcome = 'open' OR ? = 'deferred')`).run(t, id, r.state)
-    event(db, id, null, 'items_settled', Object.fromEntries(['done', 'filed', 'dropped'].map(s => [s, items.filter(i => i.state === s).length])))
+    event(db, id, null, 'items_settled', Object.fromEntries(ITEM_ENDS.map(s => [s, items.filter(i => i.state === s).length]).filter(([s, n]) => n || s !== 'duplicate')))
     recompute(db, id)
     return true
   }
@@ -510,10 +516,32 @@ function refreshWrapup(db, id, { check = false } = {}) {
   event(db, id, null, 'items_updated', { open: open.length })
   return true
 }
+// A waiting wrap-up card goes where its items went. A conversation copied under a new session id
+// (S14) takes its open items with it, and the copy may be the only one of the two that still reaches
+// a broker: the original of a conversation sent to the background keeps its lane and cannot. So once
+// every open item of the card is in one lane that joined it later, that lane has the card: its title
+// names it, its session sends it to the broker and takes the answer. The lane it left is off the
+// card, having no item the answer could apply to. An answered card stays: its answer is on its way.
+// rev stays, as when the list shrinks. check: only say whether it would move, without writing.
+function rehomeWrapup(db, id, { check = false } = {}) {
+  const r = id ? getReq(db, id) : null
+  if (!r || r.source !== 'wrap-up' || !isWaiting(r)) return false
+  const open = wrapupItems(db, id).filter(i => i.state === 'open')
+  const homes = [...new Set(open.map(i => i.lane))]
+  const home = homes.length === 1 ? getLane(db, id, homes[0]) : null
+  if (!home || home.lane === r.origin_lane || home.outcome !== 'open' || !(home.joined_at > r.created_at)) return false
+  if (check) return true
+  const t = now()
+  db.prepare('UPDATE requests SET origin_lane = ?, title = ?, updated_at = ? WHERE id = ?').run(home.lane, wrapupTitle(open, [home.lane]), t, id)
+  db.prepare('DELETE FROM request_lanes WHERE request_id = ? AND lane = ?').run(id, r.origin_lane)
+  event(db, id, home.lane, 'moved', { from: r.origin_lane })
+  return true
+}
 // Waiting cards that no longer match their items: settled by a session still running a version that
-// left the card alone. Read-only; the caller takes the lock when there is one to put right.
-const staleWrapups = db => db.prepare("SELECT id FROM requests WHERE source = 'wrap-up' AND state IN ('awaiting_human','deferred')").all()
-  .map(r => r.id).filter(id => refreshWrapup(db, id, { check: true }))
+// left the card alone, or left behind by a copy that took the items. Read-only; the caller takes the
+// lock when there is one to put right.
+const waitingWrapups = db => db.prepare("SELECT id FROM requests WHERE source = 'wrap-up' AND state IN ('awaiting_human','deferred')").all().map(r => r.id)
+const staleWrapups = db => waitingWrapups(db).filter(id => refreshWrapup(db, id, { check: true }) || rehomeWrapup(db, id, { check: true }))
 
 // What an agent is told of the card an item is on.
 function cardOf(db, id) {
@@ -642,11 +670,12 @@ function settleWrapup(db, r, text, via, shown = []) {
 }
 
 // Cards that have closed here while the broker still holds them open, for this session to close
-// there: its own, and those of sessions no longer running.
+// there: its own, those of sessions no longer running, and those it is on with another session, as
+// the copy of a conversation is (S14): the original may be running and yet not reach the broker.
 function brokerLeft(db, lane) {
   return db.prepare(`SELECT r.id, r.origin_lane FROM broker_sent b JOIN requests r ON r.id = b.request_id
     WHERE r.state IN ('resolved','superseded','withdrawn') AND COALESCE(r.local, 0) = 0 ORDER BY r.updated_at`).all()
-    .filter(r => r.origin_lane === lane || !laneOwner(db, r.origin_lane)).slice(0, 20).map(r => r.id)
+    .filter(r => r.origin_lane === lane || !laneOwner(db, r.origin_lane) || !!getLane(db, r.id, lane)).slice(0, 20).map(r => r.id)
 }
 
 // Wrap-up cards outlive their session, so nobody sends them to the broker or collects their answers.
@@ -1009,8 +1038,15 @@ const commands = {
       // Its open items move with it: an item has one session, and the copy is where the work goes on.
       const moved = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items'").get()
         ? db.prepare("UPDATE items SET lane = ?, session = ? WHERE lane = ? AND state = 'open'").run(a.lane, a.session ?? null, a.from_lane).changes : 0
-      if (moved) event(db, null, a.lane, 'items_moved', { from: a.from_lane, items: moved })
-      return { ok: true, carried: rows.map(r => r.id), ...(moved ? { items_moved: moved } : {}) }
+      if (moved) {
+        event(db, null, a.lane, 'items_moved', { from: a.from_lane, items: moved })
+        // So does what the person typed there: a drop they asked for before the copy was made can
+        // still be checked against their words. Kept as long as it would have been.
+        db.prepare('INSERT INTO typed (lane, at, text) SELECT ?, at, text FROM typed WHERE lane = ?').run(a.lane, a.from_lane)
+      }
+      // And the wrap-up card that lists them, once all it still lists are here.
+      const cards = rows.filter(r => r.source === 'wrap-up').map(r => r.id).filter(id => rehomeWrapup(db, id))
+      return { ok: true, carried: rows.map(r => r.id), ...(moved ? { items_moved: moved } : {}), ...(cards.length ? { cards_moved: cards } : {}) }
     })
   },
 
@@ -1018,7 +1054,8 @@ const commands = {
   // Work a session left open that is not a decision: a next step, a follow-up, something to file.
   // The agent raises them at the end of a turn (**Open:** line); the host matches each against the
   // lane's open items and sends the new texts in raise and the repeated ones' ids in again. An item
-  // ends only in a named state: done or filed by the agent, dropped or done by the person.
+  // ends only in a named state: done or filed by the agent, or closed by it as a duplicate of
+  // another that stays open; dropped or done by the person.
   // Silence and a session's end close nothing.
   'items-raise'(db, a) {
     return tx(db, () => {
@@ -1037,13 +1074,18 @@ const commands = {
         event(db, null, a.lane, 'item_raised', { item: id })
         raised.push(id)
       }
+      const named = [...raised]
       for (const x of Array.isArray(a.again) ? a.again : []) {
         const id = String(x?.id ?? x)
         // Its own item, or one agreed in this folder that it took over from an ended session.
-        const r = db.prepare(`UPDATE items SET reraised = reraised + 1, touched_at = ?, proposal = COALESCE(?, proposal) WHERE id = ? AND state = 'open'
+        const r = db.prepare(`UPDATE items SET reraised = reraised + 1, unlisted = 0, touched_at = ?, proposal = COALESCE(?, proposal) WHERE id = ? AND state = 'open'
           AND (lane = ? OR (accepted = 1 AND cwd = ? AND lane != ?))`).run(t, proposalOf(x?.proposal), id, a.lane, a.cwd ?? '', a.lane)
-        if (r.changes) event(db, null, a.lane, 'item_reraised', { item: id })
+        if (r.changes) { event(db, null, a.lane, 'item_reraised', { item: id }); named.push(id) }
       }
+      // The turn ended without naming these: counted, so the agent is shown which it stopped naming
+      // (itemsText). It closes nothing. The host calls this for every turn that ends while the lane
+      // has open items, also one with no items block; an older host only when there was a block.
+      db.prepare(`UPDATE items SET unlisted = COALESCE(unlisted, 0) + 1 WHERE lane = ? AND state = 'open' AND id NOT IN (${named.map(() => '?').join(',') || "''"})`).run(a.lane, ...named)
       return { ok: true, raised }
     })
   },
@@ -1072,18 +1114,22 @@ const commands = {
       return { ok: true, carried: r.changes }
     })
   },
-  // The agent marks an item done or filed (with what it was filed as); the person may also drop it.
+  // The agent marks an item done or filed (with what it was filed as), or a duplicate of another
+  // open item of its session (duplicate_of), which stays open; the person may also drop it.
   // A drop the person asked for in chat comes through the agent with their words (quote), and is
   // recorded as theirs only when they typed them in this session since the item was raised.
   // The wrap-up card the item is on follows in the same transaction; the answer says what became of it.
   'item-settle'(db, a) {
-    const BY = { agent: ['done', 'filed'], person: ['done', 'dropped'] }
+    const BY = { agent: ['done', 'filed', 'duplicate'], person: ['done', 'dropped'] }
     const by = a.by === 'person' ? 'person' : 'agent'
     const relayed = by === 'agent' && a.state === 'dropped' && !!String(a.quote ?? '').trim()
     if (by === 'agent' && a.state === 'dropped' && !relayed)
       return { ok: false, error: 'only the user drops an item: if they told you to in this session, pass quote with their exact words; otherwise leave it open' }
     if (!relayed && !BY[by].includes(a.state)) return { ok: false, error: `the ${by} settles an item as ${BY[by].join(' or ')}` }
     if (a.state === 'filed' && !String(a.filed_as ?? '').trim()) return { ok: false, error: 'filed needs filed_as: the id it was filed as' }
+    const of = a.state === 'duplicate' ? String(a.duplicate_of ?? '').trim().toLowerCase() : null
+    if (a.state === 'duplicate' && !/^it-[0-9a-f]{6}$/.test(of)) return { ok: false, error: 'duplicate needs duplicate_of: the id of the open item that names the same work, which stays open' }
+    if (of && of === String(a.id ?? '').toLowerCase()) return { ok: false, error: 'an item is not a duplicate of itself: duplicate_of is the other item, the one that stays open' }
     return tx(db, () => {
       if (by === 'agent') {
         const owned = ownershipProblem(db, a.lane, a.token)
@@ -1092,9 +1138,9 @@ const commands = {
       const it = db.prepare('SELECT * FROM items WHERE id = ?').get(a.id)
       // An agent settles its own session's items, and those the person agreed to in its folder
       // whose session has ended.
-      const mine = it && (it.lane === a.lane || (it.accepted && !laneOwner(db, it.lane) &&
-        it.cwd === db.prepare('SELECT cwd FROM lanes WHERE lane = ?').get(a.lane)?.cwd))
-      if (!it || (by === 'agent' && !mine)) return { ok: false, error: `no item ${a.id} in this session` }
+      const isMine = i => !!i && (i.lane === a.lane || (!!i.accepted && !laneOwner(db, i.lane) &&
+        i.cwd === db.prepare('SELECT cwd FROM lanes WHERE lane = ?').get(a.lane)?.cwd))
+      if (!it || (by === 'agent' && !isMine(it))) return { ok: false, error: `no item ${a.id} in this session` }
       const told = () => {
         const card = cardOf(db, it.wrapup_id)
         const left = db.prepare("SELECT COUNT(*) AS n FROM items WHERE lane = ? AND state = 'open'").get(by === 'agent' ? a.lane : it.lane).n
@@ -1106,14 +1152,20 @@ const commands = {
       }
       if (relayed && !saidHere(db, a.lane, a.quote, it.raised_at))
         return { ok: false, error: 'not dropped: the user did not type those words in this session since the item was raised. Quote their message exactly (two words or more, or all of it), or leave the item open and ask them' }
+      // A duplicate closes only against an open item of the same session, so the work stays on the
+      // list under that one. It takes what the person agreed to for the one that closes.
+      const kept = of ? db.prepare('SELECT * FROM items WHERE id = ?').get(of) : null
+      if (of && (!isMine(kept) || kept.state !== 'open'))
+        return { ok: false, error: `not closed: ${of} is not an open item of this session. A duplicate closes only while the item it repeats stays open; if the work is finished use done, and only the user drops an item` }
       const where = relayed ? 'chat' : typeof a.where === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(a.where) ? a.where : by === 'agent' ? 'session' : 'pane'
-      db.prepare('UPDATE items SET state = ?, settled_at = ?, settled_by = ?, settled_where = ?, filed_as = ? WHERE id = ?')
-        .run(a.state, now(), relayed ? 'person' : by, where, a.state === 'filed' ? String(a.filed_as).trim().slice(0, 80) : null, it.id)
-      event(db, null, it.lane, 'item_settled', { item: it.id, state: a.state, by: relayed ? 'person' : by, where, ...(relayed ? { relayed_by: 'agent' } : {}) })
+      db.prepare('UPDATE items SET state = ?, settled_at = ?, settled_by = ?, settled_where = ?, filed_as = ?, duplicate_of = ? WHERE id = ?')
+        .run(a.state, now(), relayed ? 'person' : by, where, a.state === 'filed' ? String(a.filed_as).trim().slice(0, 80) : null, kept?.id ?? null, it.id)
+      if (kept && it.accepted && !kept.accepted) db.prepare('UPDATE items SET accepted = 1, proposal = COALESCE(?, proposal) WHERE id = ?').run(it.proposal, kept.id)
+      event(db, null, it.lane, 'item_settled', { item: it.id, state: a.state, by: relayed ? 'person' : by, where, ...(relayed ? { relayed_by: 'agent' } : {}), ...(kept ? { of: kept.id } : {}) })
       refreshWrapup(db, it.wrapup_id)
       const cwd = db.prepare('SELECT cwd FROM lanes WHERE lane = ?').get(a.lane ?? it.lane)?.cwd
       if (!commands.items(db, { lane: a.lane ?? it.lane, cwd }).items.length) db.prepare('DELETE FROM typed WHERE lane = ?').run(a.lane ?? it.lane)
-      return { ok: true, id: it.id, state: a.state, ...told() }
+      return { ok: true, id: it.id, state: a.state, ...(kept ? { kept: kept.id } : {}), ...told() }
     })
   },
 
@@ -1278,7 +1330,7 @@ const commands = {
       return { owner: true, took_over: tookOver, requeued }
     })
     // Whatever the profile says now: a card left waiting on settled items is put right.
-    if (staleWrapups(db).length) tx(db, () => { for (const id of staleWrapups(db)) refreshWrapup(db, id) })
+    if (staleWrapups(db).length) tx(db, () => { for (const id of staleWrapups(db)) { refreshWrapup(db, id); rehomeWrapup(db, id) } })
     const list = { ...commands.list(db, {}), overlay: loadOverlay(), install: queueInstallId(db), paused: isPaused(db, a.lane) }
     if (!own.owner) return { ok: true, ...own, pending: [], watch: [], ...list }
     const watch = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND ${WATCHABLE}`).all(a.lane).map(r => ({ id: r.id, verify_command: r.verify_command }))

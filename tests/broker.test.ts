@@ -157,6 +157,35 @@ test('a wrap-up card whose list shrank is sent again, though its rev is the same
   expect(f.http.filter(h => h.tool === 'edge_put_ask').length).toBe(2)
 })
 
+// A wrap-up card goes to the copy of a conversation with its items (the store moves it): the copy,
+// here lane web, sends it and collects its answer, and the session it left sends it no more.
+const moved = (at: string) => card({ id: 'nk-w', source: 'wrap-up', marker: 'c:nk-w', updated_at: at })
+test('a wrap-up card that moved to this session is sent by it, and its answer collected', async ($, on) => {
+  const cards = [card({ id: 'nk-w', source: 'wrap-up', marker: 'c:nk-w', origin_lane: 'web-old', lanes: [{ ...card().lanes[0], lane: 'web-old' }, card().lanes[0]] })]
+  const f = fixture(on, { cards, answers: [] as any[] })
+  await start($, f)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask')).toEqual([])
+  expect(f.http.filter(h => h.tool === 'edge_answers')).toEqual([])
+  cards[0] = moved('2026-11-20T10:00:05Z')
+  await f.clock.advance(2000)
+  await f.clock.advance(2000)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask').map(h => h.args.ask.id)).toEqual(['na-abcd1234-nk-w'])
+  await f.clock.advance(20000)
+  expect(f.http.find(h => h.tool === 'edge_answers')?.args).toMatchObject({ sessionId: 'sess' })
+})
+
+test('the session a wrap-up card left stops sending it, and does not send it as closed', async ($, on) => {
+  const cards = [moved('2026-11-20T10:00:00Z')]
+  const f = fixture(on, { cards })
+  await start($, f)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask').length).toBe(1)
+  cards[0] = card({ id: 'nk-w', source: 'wrap-up', marker: 'c:nk-w', origin_lane: 'copy', title: 'Moved', updated_at: '2026-11-20T10:00:05Z', lanes: [{ ...card().lanes[0], lane: 'copy' }] })
+  await f.clock.advance(2000)
+  await f.clock.advance(2000)
+  await f.clock.advance(600_000)
+  expect(f.http.filter(h => h.tool === 'edge_put_ask').length).toBe(1)
+})
+
 test('a card another session left open at the broker is closed there', async ($, on) => {
   const f = fixture(on, { cards: [], left: ['nk-old'] })
   await start($, f)

@@ -225,6 +225,24 @@ test('Codex keeps a turn\'s items even when an answer is waiting, and marks the 
   assert.equal(busy(), 0, 'the turn ended')
 })
 
+test('Codex counts the turns that end without naming an open item, and the agent closes one that repeats another', async () => {
+  profile({ auto_cards: true, open_items: true })
+  const stop = (text, turn) => hook('stop', { last_assistant_message: text, stop_hook_active: false, turn_id: turn })
+  const items = () => aq('items', { all: true, closed: true }).items
+  stop('Nothing is left.', 'turn-1')
+  stop('Sent for review.\n\n**Open:** Apply your comments once you have been through the list', 'turn-2')
+  stop('It is the second file.', 'turn-3')
+  stop('Posted.\n\n**Open:** Apply review comments from the thread', 'turn-4')
+  stop('Yes.', 'turn-5')
+  assert.deepEqual(items().map(i => i.unlisted), [3, 1], 'also turns with no items block')
+  const told = ctx(hook('prompt', { prompt: 'what is left?' }))
+  assert.match(told, /once you have been through the list \(not listed at the end of your last 3 turns\)/)
+  const [old, kept] = items()
+  const res = await server()('attention_item', { id: old.id, state: 'duplicate', duplicate_of: kept.id })
+  assert.deepEqual([res.ok, res.kept, res.open_items], [true, kept.id, 1])
+  assert.deepEqual(items().map(i => i.state), ['duplicate', 'open'])
+})
+
 test('the MCP server lists attention_item only when open_items is on', async () => {
   const list = () => JSON.parse(execFileSync('node', ['--no-warnings', SERVER], { env, encoding: 'utf8', input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n' })).result.tools.map(t => t.name)
   profile({ open_items: false })

@@ -200,13 +200,17 @@ async function postTurnEndCard($: any, text: string) {
 }
 
 // The items a turn ended with: new ones raised, repeated ones counted (docs/scenarios.md, Open items).
+// A turn that ends without the block is recorded too while the lane has open items: the store counts
+// the turns an item went unnamed, so the agent is shown the ones it stopped naming.
 async function recordItems($: any, text: string) {
   const texts = openLineOf(text)
-  if (!texts.length) return
+  if (!texts.length && !openItems) return
   const open = await aq($, 'items', { lane, cwd })
   const { raise, again } = itemsOfTurn(open.ok ? open.items : [], texts)
   const res = await aq($, 'items-raise', { lane, token, session: await $.session.id(), cwd, raise, again })
   if (!res.ok) diag.note('items', `not recorded: ${res.error}`)
+  // Until the next sync counts them.
+  else openItems = Math.max(openItems, raise.length + again.length)
 }
 
 // Publish an end-of-turn card and keep the reply it came from in the local store, so the person
@@ -626,6 +630,8 @@ let autoCards = false
 // Profile open_items: the agent names work it leaves open in a closing block (docs/scenarios.md).
 let itemsOn = false
 let itemToolRegistered = false
+// How many open items the last sync counted for this lane.
+let openItems = 0
 let lastSyncAt = 0
 const ownOpen = () => lastRequests.some(r =>
   !['resolved', 'superseded', 'withdrawn'].includes(r.state) && r.lanes.some(l => l.lane === lane && l.outcome === 'open'))
@@ -766,6 +772,7 @@ async function poll($: any) {
     quietPoll = s.overlay?.profile?.quiet_poll === true
     autoCards = s.overlay?.profile?.auto_cards === true
     itemsOn = s.overlay?.profile?.open_items === true
+    openItems = typeof s.items === 'number' ? s.items : 0
     // Its tool only where the profile asks for open items, so other sessions see no new tool.
     if (itemsOn && !itemToolRegistered) {
       itemToolRegistered = true
@@ -1920,7 +1927,7 @@ export const register: Register = on => {
   on('tool.run', { tool: 'mcp__needs-attention__attention_item' }, async ($, e) => {
     if (!isOwner) return notOwnerResult($)
     const a = e as any
-    const res = await aq($, 'item-settle', { id: a.id, lane, token, state: a.state, filed_as: a.filed_as, quote: a.quote, by: 'agent', where: 'session' })
+    const res = await aq($, 'item-settle', { id: a.id, lane, token, state: a.state, filed_as: a.filed_as, duplicate_of: a.duplicate_of, quote: a.quote, by: 'agent', where: 'session' })
     kick($)
     return toolResult($, res)
   }).catch(() => ({ result: JSON.stringify({ ok: false, error: 'Needs Attention store failed' }) }))

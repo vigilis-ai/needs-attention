@@ -81,3 +81,30 @@ test('without open_items the session ending raises no wrap-up', async ($, on) =>
   await $.session.end({ reason: 'exit' })
   expect(w.calls.some(c => c.cmd === 'wrapup')).toBe(false)
 })
+
+test('a turn that ends without the block is still recorded while items are open, so the store counts what went unnamed', async ($, on) => {
+  const w = world(on, true)
+  await start($, w)
+  await w.clock.advance(12000)
+  const raises = () => w.calls.filter(c => c.cmd === 'items-raise').map(c => [c.args.raise.length, c.args.again.length])
+  await endTurn($, 'Nothing left to do.')
+  expect(raises()).toEqual([])
+  await endTurn($, 'Merged.\n\n**Open:** Update the toolkit; File the resume gap')
+  await endTurn($, 'It is the second file.')
+  await endTurn($, 'Done.\n\n**Open item, nothing needed from you:** Do: File the resume gap')
+  expect(raises()).toEqual([[2, 0], [0, 0], [0, 1]])
+})
+
+test('the agent closes an item that repeats another as a duplicate of it, and is told which items it stopped naming', async ($, on) => {
+  const w = world(on, true)
+  await start($, w)
+  await w.clock.advance(12000)
+  await endTurn($, 'Merged.\n\n**Open:** Apply your comments; Apply review comments from the thread')
+  w.items[0].unlisted = 4
+  await $.prompt.submit({ text: 'what is left?', origin: { kind: 'composer' } })
+  expect(w.told).toContain('it-0: Apply your comments (not listed at the end of your last 4 turns)')
+  expect(w.told).toContain('settle it as duplicate with duplicate_of')
+  const r: any = await ($ as any).tool.run({ tool: 'mcp__needs-attention__attention_item', id: 'it-0', state: 'duplicate', duplicate_of: 'it-1' })
+  expect(JSON.parse(r.result).ok).toBe(true)
+  expect(w.calls.find(c => c.cmd === 'item-settle')?.args).toMatchObject({ id: 'it-0', state: 'duplicate', duplicate_of: 'it-1', by: 'agent' })
+})
