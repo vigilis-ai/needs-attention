@@ -130,7 +130,7 @@ test('an expired AWS session posts a card at the failed tool, can be answered at
   const aws = {
     tool_name: 'Bash',
     tool_input: { command: "aws sts get-caller-identity --query 'Account' --profile=demo 2>&1 | tail -5" },
-    tool_response: 'An error occurred (ExpiredToken) when calling the GetCallerIdentity operation: expiry details',
+    tool_response: { content: [{ type: 'text', text: 'Shell output:\nAn error occurred (ExpiredToken) when calling the GetCallerIdentity operation: expiry details' }] },
   }
   const out = ctx(hook('post-tool', aws))
   const [posted] = aq('list').requests
@@ -152,6 +152,12 @@ test('an expired AWS session posts a card at the failed tool, can be answered at
   }))
   hook('post-tool', { tool_name: 'Bash', tool_input: { command: posted.verify_command }, tool_use_id: 'check', transcript_path: transcript })
   assert.equal(card(posted.id).state, 'resolved')
+
+  hook('post-tool', aws)
+  const [newCard] = aq('list').requests
+  assert.notEqual(newCard.id, posted.id, 'a later expiry gets a fresh card')
+  hook('stop', { last_assistant_message: 'Should I use JSON for the export?' })
+  assert.ok(aq('list').requests.some(r => r.source === 'turn-end'), 'a later decision still gets its own card')
 })
 
 test('an AWS error reported by a script asks for immediate publication from the agent', () => {
@@ -203,6 +209,24 @@ test('a paused lane gets no answers until it resumes', async () => {
   assert.equal(card(pub.id).lanes[0].delivery, 'pending')
   aq('pause', { lane, token: tokenOf(THREAD), paused: false })
   assert.match(ctx(hook('prompt', { prompt: 'go' })), /"JSON"/)
+})
+
+test('a paused lane can raise a local AWS card without taking an answer', async () => {
+  profile({ auto_cards: true })
+  const call = server()
+  const pub = await call('attention_publish', DECISION)
+  const [participant] = card(pub.id).lanes
+  assert.equal(aq('pause', { lane: participant.lane, token: tokenOf(THREAD), paused: true }).ok, true)
+  answer(pub.id)
+  const result = ctx(hook('post-tool', {
+    tool_name: 'Bash',
+    tool_input: { command: 'aws s3 ls' },
+    tool_response: 'An error occurred (ExpiredToken) when calling the ListBuckets operation',
+  }))
+  const local = aq('list').requests.find(r => r.kind === 'action')
+  assert.equal(local.local, 1)
+  assert.match(result, new RegExp(`action card ${local.id} is open`))
+  assert.equal(card(pub.id).lanes[0].delivery, 'pending')
 })
 
 test('only_in keeps the hooks out of other folders', async () => {

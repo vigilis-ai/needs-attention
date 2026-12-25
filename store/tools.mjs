@@ -121,15 +121,16 @@ const AWS_CREDENTIAL_ERROR =
 // A script can catch an AWS SDK exception and report it as JSON while exiting successfully.
 // This is enough to alert the agent, but only the CLI diagnostic can trigger automatic posting.
 const AWS_JSON_ERROR = /(?:^|[{,])\s*"message"\s*:\s*"[^"\r\n]*\b(?:ExpiredToken(?:Exception)?|InvalidClientTokenId|UnrecognizedClientException)\b/im
+const AWS_EXPIRY_HINT = /^\s*(?:(?:aws: \[ERROR\]: )?An error occurred \(RequestExpired\) when calling the [\w-]+ operation\b|(?:The )?SSO session[^\r\n]*(?:expired|invalid)\b|Error when retrieving token from sso: Token has expired\b)/im
 export const authFailureReported = (output, failed) =>
-  AWS_CREDENTIAL_ERROR.test(output) || AWS_JSON_ERROR.test(output) || (failed && AUTH_FAILURE.test(output))
+  AWS_CREDENTIAL_ERROR.test(output) || AWS_JSON_ERROR.test(output) || AWS_EXPIRY_HINT.test(output) || (failed && AUTH_FAILURE.test(output))
 
 // A single AWS invocation, optionally with common output-only shell filters. A compound command
 // can print a real AWS error too, but it can be ambiguous which credential it used.
 const AWS_COMMAND = /^aws[ \t]+((?:[^\s'"\x60$;&|<>()#\\]|'[^'\r\n]*'|"[^"\r\n\x60$\\]*"|[ \t])+?)(?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*(?:head|tail)(?:[ \t]+(?:-n[ \t]+)?-?\d+)?)?$/
 const PROFILE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
 
-export function awsCredentialAction(command, output, lane) {
+export function awsCredentialAction(command, output) {
   if (!AWS_CREDENTIAL_ERROR.test(output)) return null
   const match = String(command ?? '').trim().match(AWS_COMMAND)
   if (!match) return null
@@ -151,8 +152,8 @@ export function awsCredentialAction(command, output, lane) {
     blocked: 'Work that needs these AWS credentials',
     continues: 'Requested work that can proceed without AWS',
     defer_consequence: 'Work that needs these credentials stays blocked.',
-    dedupe_key: `aws-credentials:${lane}:${profile ?? ''}`,
     verify_command: check,
+    reuse_check: true,
     domain: 'release-ops',
   }
 }

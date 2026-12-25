@@ -1913,22 +1913,20 @@ export const register: Register = on => {
     if (verifiesCard) {
       if (ranToCompletion) {
         // Only the command and whether it succeeded are recorded; never its output.
-        await aq($, 'observe', { lane, token, command: cmd, ok: !failed })
+        const observed = await aq($, 'observe', { lane, token, command: cmd, ok: !failed })
         kick($)
+        if (observed.matched?.length) return r
       } else {
         dlog($, `needs-attention: ${cmd} did not run to completion in the foreground; not counted as a check`)
       }
     }
-    if (!ranToCompletion || verifiesCard || paused) return r
     const output = [res.stderr, res.stdout, r.text].filter(x => typeof x === 'string').join('\n')
     if (!authFailureReported(output, failed)) return r
-    const action = isOwner && autoCards ? awsCredentialAction(e.command, output, lane) : null
+    const action = ranToCompletion && isOwner && autoCards ? awsCredentialAction(e.command, output) : null
     let hint = AUTH_HINT
     if (action) {
-      const existing = openActionForCheck(lastRequests, lane, action.verify_command)
-      const posted = existing ?? await aq($, 'publish', { ...action, lane, token, session: await $.session.id(), cwd, marker: await markerOf($) })
-      if (existing || posted.ok) {
-        publishedThisTurn = true
+      const posted = await aq($, 'publish', { ...action, lane, token, session: await $.session.id(), cwd })
+      if (posted.ok) {
         hint = credentialCardHint(posted.id)
         kick($)
       }

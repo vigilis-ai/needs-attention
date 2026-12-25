@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { run, normalizeCommand } from '../store/aq.mjs'
 import { dataPaths } from '../store/paths.mjs'
 import { appendDiag } from '../store/diag.mjs'
-import { AUTH_HINT, authFailureReported, awsCredentialAction, credentialCardHint, openActionForCheck, briefPrompt, itemsPrompt, itemsText } from '../store/tools.mjs'
+import { AUTH_HINT, authFailureReported, awsCredentialAction, credentialCardHint, briefPrompt, itemsPrompt, itemsText } from '../store/tools.mjs'
 import { world } from '../world/active.mjs'
 import { claim, deliver, resync } from './lane.mjs'
 
@@ -115,21 +115,28 @@ export async function handle(event, input, env = process.env) {
     const cmd = normalizeCommand(command)
     const parts = []
     const verifiesCard = cmd && (s.watch ?? []).some(w => w.verify_command === cmd)
+    let finished = true
+    let observed
     if (verifiesCard) {
       const code = await exitCodeWithin(input.transcript_path, input.tool_use_id, RECORD_WAIT_MS())
+      finished = code !== null
       // Only the command and whether it passed are recorded; never its output.
-      if (code !== null) run('observe', { lane: l.lane, token: l.token, command: cmd, ok: code === 0 })
+      if (finished) observed = run('observe', { lane: l.lane, token: l.token, command: cmd, ok: code === 0 })
       else note(`${cmd} did not finish in the foreground; not counted as a check`)
     }
-    const out = typeof input.tool_response === 'string' ? input.tool_response : JSON.stringify(input.tool_response ?? '')
-    if (!paused && !verifiesCard && authFailureReported(out, true)) {
-      const action = s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true
-        ? awsCredentialAction(command, out, l.lane) : null
-      const existing = action && openActionForCheck(s.requests ?? [], l.lane, action.verify_command)
-      const posted = action && !existing && run('publish', {
-        ...action, lane: l.lane, token: l.token, session: l.session, cwd: l.cwd, marker: turnMarker(input.turn_id),
+    const response = input.tool_response
+    const out = typeof response === 'string' ? response : [
+      response?.stdout, response?.stderr, response?.output, response?.text, response?.message,
+      ...(Array.isArray(response?.content) ? response.content.map(block => block?.text) : []),
+      JSON.stringify(response ?? ''),
+    ].filter(value => typeof value === 'string').join('\n')
+    if (!observed?.matched?.length && authFailureReported(out, true)) {
+      const action = finished && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true
+        ? awsCredentialAction(command, out) : null
+      const posted = action && run('publish', {
+        ...action, lane: l.lane, token: l.token, session: l.session, cwd: l.cwd,
       })
-      parts.push(existing || posted?.ok ? credentialCardHint((existing || posted).id) : AUTH_HINT)
+      parts.push(posted?.ok ? credentialCardHint(posted.id) : AUTH_HINT)
     }
     if (!paused) parts.push(answersText(deliver(l, resync(l).pending ?? [], [], { via: 'codex-tool' })))
     return context('PostToolUse', parts)

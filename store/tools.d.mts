@@ -6,15 +6,15 @@ export declare const briefPrompt: (world: typeof import('../world/active.mjs').w
 export declare const AUTH_FAILURE: RegExp
 export declare const AUTH_HINT: string
 export declare const authFailureReported: (output: string, failed: boolean) => boolean
-export declare const awsCredentialAction: (command: string, output: string, lane: string) => {
+export declare const awsCredentialAction: (command: string, output: string) => {
   kind: 'action'
   title: string
   ask: string
   blocked: string
   continues: string
   defer_consequence: string
-  dedupe_key: string
   verify_command: string
+  reuse_check: true
   domain: 'release-ops'
 } | null
 export declare const openActionForCheck: (requests: NkRequest[], lane: string, check: string) => NkRequest | undefined

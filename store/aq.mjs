@@ -821,6 +821,12 @@ const commands = {
     return tx(db, () => {
       const owned = ownershipProblem(db, a.lane, a.token)
       if (owned) return { ok: false, error: owned }
+      if (check && a.reuse_check === true) {
+        const open = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND l.outcome = 'open'
+          AND r.${OPEN} AND r.kind = 'action' AND COALESCE(l.verify_command, r.verify_command) = ?
+          ORDER BY r.created_at LIMIT 1`).get(a.lane, check)
+        if (open) return { ok: true, id: open.id, deduped: true, state: open.state }
+      }
       const t = now()
       const existing = a.dedupe_key
         ? db.prepare(`SELECT * FROM requests WHERE dedupe_key = ? AND ${OPEN} ORDER BY created_at LIMIT 1`).get(a.dedupe_key)
