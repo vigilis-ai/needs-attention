@@ -36,8 +36,11 @@ Codex sessions can post to the same queue. Install this repository as a Codex pl
 | `attention_status` | This lane's open cards and the answers so far. |
 | `attention_resolve` | Close the agent's side once it has acted on the answer. An action closes only after its check passed in the foreground. |
 | `attention_propose_dismiss` | Propose closing cards nobody needs any more. Nothing closes until you press Dismiss. |
+| `attention_request_push` | In a Claude Code terminal, ask to push the current commit to one configured remote branch. |
 
-Native Claude Code permissions stay the only authorization: the tools run after permission checks, and a denied call writes no card. Approval cards are disabled.
+Native Claude Code permissions still apply. General approval cards in the shared queue are disabled.
+
+For a push that needs your go-ahead, open **Needs Attention** in the terminal that asked. The push card shows the repository, remote address, branch, and exact commit. Press **Push this commit** to submit the scoped instruction through Claude Code's own consent API. The approval applies to a single foreground, non-force push and expires after ten minutes. If the commit, destination or session changes, ask for a fresh review. The same terminal reports the result. Shared panes and brokers continue to carry ordinary queue replies.
 
 ## What you get
 

@@ -1,3 +1,15 @@
+export type PushCard = {
+  id: string
+  root: string
+  remote: string
+  url: string
+  branch: string
+  commit: string
+  expires: number
+  status: 'review' | 'approved' | 'pushed' | 'closed'
+  note?: string
+}
+
 export type NkLane = {
   lane: string
   task_ref: string | null
@@ -94,6 +106,7 @@ declare module 'claude-code' {
       paneRepo: string | null
       showHelp: boolean | null
       /** Cards waiting on the person's Dismiss press (attention_propose_dismiss, /needs-attention dismiss). */
+      pushCard: PushCard | null
       pendingDismiss: { ids: string[]; reason: string | null; by: 'you' | 'agent'; goneOnly?: boolean } | null
     }
   }
