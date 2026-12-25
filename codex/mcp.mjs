@@ -21,24 +21,24 @@ import { publishSchema, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tool
 import { world } from '../world/active.mjs'
 import { claim, deliver, resync } from './lane.mjs'
 
-const VERSION = '1.9.1'
+const VERSION = '1.10.0'
 const PROTOCOL = '2025-06-18'
 // Renewed well inside the store's lease (AQ_LEASE_MS, 15 s) so the lane stays held, and shown as
 // online in the pane, while the Codex session runs.
 const HEARTBEAT_MS = () => Number(process.env.AQ_CODEX_HEARTBEAT_MS || 5000)
 const started = Date.now()
 
-const RESULT_NEXT = 'Continue independent work now. Do not wait or poll in a loop; the answer reaches you at your next turn, or call attention_status to collect it.'
+const RESULT_NEXT = 'Continue only independent work already part of the request. Keep the blocked work paused. With trusted hooks, the answer can arrive after a tool call. If nothing can proceed, yield the turn.'
 
 export const TOOLS = [
   {
     name: 'attention_publish',
     description:
-      `Publish a genuine human dependency to the user's "Needs Attention" queue, as soon as you discover it, then keep doing independent work. ` +
+      `Publish a genuine human dependency to the user's "Needs Attention" queue as soon as you discover it, before attempting workarounds or changing tasks. ` +
       `Use it only for something the user must do or decide (expired MFA/SSO, a product decision); approval cards are disabled pending participant binding. ` +
       `Do not use it for external waits nobody can act on (e.g. app store review). Never ask for secrets or codes. ` +
       `Use dedupe_key for blockers other lanes may share. The user answers from their queue; each answer reaches you as a message starting "[needs-attention <id> rev N…]", ` +
-      `at your next turn or in the result of your next Needs Attention call.`,
+      `after a tool call with trusted hooks or in the result of your next Needs Attention call.`,
     inputSchema: publishSchema(world),
   },
   {

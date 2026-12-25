@@ -22,13 +22,14 @@ import { fileURLToPath } from 'node:url'
 import { run, normalizeCommand } from '../store/aq.mjs'
 import { dataPaths } from '../store/paths.mjs'
 import { appendDiag } from '../store/diag.mjs'
-import { AUTH_FAILURE, AUTH_HINT, briefPrompt, itemsPrompt, itemsText } from '../store/tools.mjs'
+import { AUTH_HINT, authFailureReported, awsCredentialAction, credentialCardHint, briefPrompt, itemsPrompt, itemsText } from '../store/tools.mjs'
 import { world } from '../world/active.mjs'
 import { claim, deliver, resync } from './lane.mjs'
 
 const SHELL_TOOLS = /^(Bash|shell|local_shell|exec_command)$/
 const CLOSED = ['resolved', 'superseded', 'withdrawn']
 const SLASH_COMMAND = /^\s*\/[A-Za-z][\w:-]*(\s|$)/
+const turnMarker = id => id ? `t:${String(id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 58)}` : undefined
 // How long post-tool waits for Codex to write the finished call to the session's record.
 const RECORD_WAIT_MS = () => Number(process.env.AQ_CODEX_RECORD_WAIT_MS || 1500)
 
@@ -106,18 +107,37 @@ export async function handle(event, input, env = process.env) {
   }
 
   if (event === 'post-tool') {
-    if (!SHELL_TOOLS.test(String(input.tool_name ?? ''))) return null
+    if (!SHELL_TOOLS.test(String(input.tool_name ?? ''))) {
+      return paused ? null : context('PostToolUse', [answersText(deliver(l, s.pending ?? [], [], { via: 'codex-tool' }))])
+    }
     const raw = input.tool_input?.command
-    const cmd = normalizeCommand(Array.isArray(raw) ? raw.join(' ') : raw)
+    const command = Array.isArray(raw) ? raw.join(' ') : raw
+    const cmd = normalizeCommand(command)
     const parts = []
-    if (cmd && (s.watch ?? []).some(w => w.verify_command === cmd)) {
+    const verifiesCard = cmd && (s.watch ?? []).some(w => w.verify_command === cmd)
+    let finished = true
+    let observed
+    if (verifiesCard) {
       const code = await exitCodeWithin(input.transcript_path, input.tool_use_id, RECORD_WAIT_MS())
+      finished = code !== null
       // Only the command and whether it passed are recorded; never its output.
-      if (code !== null) run('observe', { lane: l.lane, token: l.token, command: cmd, ok: code === 0 })
+      if (finished) observed = run('observe', { lane: l.lane, token: l.token, command: cmd, ok: code === 0 })
       else note(`${cmd} did not finish in the foreground; not counted as a check`)
     }
-    const out = typeof input.tool_response === 'string' ? input.tool_response : JSON.stringify(input.tool_response ?? '')
-    if (AUTH_FAILURE.test(out)) parts.push(AUTH_HINT)
+    const response = input.tool_response
+    const out = typeof response === 'string' ? response : [
+      response?.stdout, response?.stderr, response?.output, response?.text, response?.message,
+      ...(Array.isArray(response?.content) ? response.content.map(block => block?.text) : []),
+      JSON.stringify(response ?? ''),
+    ].filter(value => typeof value === 'string').join('\n')
+    if (!observed?.matched?.length && authFailureReported(out, true)) {
+      const action = finished && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true
+        ? awsCredentialAction(command, out) : null
+      const posted = action && run('publish', {
+        ...action, lane: l.lane, token: l.token, session: l.session, cwd: l.cwd,
+      })
+      parts.push(posted?.ok ? credentialCardHint(posted.id) : AUTH_HINT)
+    }
     if (!paused) parts.push(answersText(deliver(l, resync(l).pending ?? [], [], { via: 'codex-tool' })))
     return context('PostToolUse', parts)
   }
@@ -155,7 +175,7 @@ const openTurnEndCards = l => (l.sync.requests ?? []).filter(r =>
 // A turn that ended on a question, unless the agent published a card itself this turn.
 async function turnEndCard(l, input, text) {
   const { turnEndCardOf, endingTail, workLinksOf, domainOf, replacedBy } = await import('../hooks/detect.ts')
-  const marker = input.turn_id ? `t:${String(input.turn_id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 58)}` : undefined
+  const marker = turnMarker(input.turn_id)
   const requests = l.sync.requests ?? []
   if (marker && requests.some(r => r.origin_lane === l.lane && r.marker === marker)) return
   const c = turnEndCardOf(text)

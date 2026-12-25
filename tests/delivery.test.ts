@@ -5,21 +5,33 @@ import { expect, mock, test } from 'claude-code/testing'
 
 type Call = { cmd: string; args: any }
 
-function harness(on: any, opts: { dropSubmits?: number; dropAs?: string; failAcks?: number; alreadyInConversation?: boolean; legacyInConversation?: boolean }) {
+function harness(on: any, opts: { dropSubmits?: number; dropAs?: string; failAcks?: number; alreadyInConversation?: boolean; legacyInConversation?: boolean; awsBlocker?: boolean }) {
   const D = { id: 'nk-t1', rev: 2, marker: '[needs-attention nk-t1 rev 2]', kind: 'action', response: 'done', message: '[needs-attention nk-t1 rev 2] the user selected DONE — RECHECK.' }
   const calls: Call[] = []
   const submits: string[] = []
+  const appends: string[] = []
   const conversation: string[] = opts.alreadyInConversation ? [D.message] : opts.legacyInConversation ? ['[needs-kev nk-t1 rev 2] the user selected DONE — RECHECK.'] : []
   let dropSubmits = opts.dropSubmits ?? 0
   let failAcks = opts.failAcks ?? 0
   let acked = false
+  let answered = !opts.awsBlocker
   const ok = (v: unknown) => ({ value: { exitCode: 0, stdout: JSON.stringify(v), stderr: '' } })
 
   on('process.run', (_: any, e: any) => {
     const cmd = e.argv[3]
     const args = JSON.parse(e.argv[4] ?? '{}')
     calls.push({ cmd, args })
-    if (cmd === 'sync') return ok({ ok: true, owner: true, now: '2026-11-10T00:00:00Z', requests: [], watch: [], pending: acked ? [] : [D] })
+    if (cmd === 'sync') return ok({
+      ok: true, owner: true, now: '2026-11-10T00:00:00Z',
+      requests: opts.awsBlocker && answered ? [{
+        id: D.id, kind: 'action', state: 'human_responded', response: 'done',
+        lanes: [{ lane: 'lane-t', outcome: 'open', verify_command: 'aws sts get-caller-identity' }],
+      }] : [],
+      overlay: { profile: { auto_cards: opts.awsBlocker === true } },
+      watch: [],
+      pending: answered && !acked ? [D] : [],
+    })
+    if (cmd === 'publish') return ok({ ok: true, id: D.id })
     if (cmd === 'delivered') {
       if (failAcks > 0) {
         failAcks -= 1
@@ -40,13 +52,20 @@ function harness(on: any, opts: { dropSubmits?: number; dropAs?: string; failAck
     return { text: e.text }
   })
   on('session.messages', () => ({ value: conversation.map(text => ({ role: 'user', text, toolUses: [] })) }))
+  on('session.append', (_: any, e: any, next: any) => {
+    const text = e.message.content[0].text
+    appends.push(text)
+    conversation.push(text)
+    return next(e)
+  })
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
   on('session.id', () => ({ value: 's-test' }))
   on('env.get', (_: any, e: any) => ({ value: e.name === 'AQ_LANE' ? 'lane-t' : undefined }))
   on('tool.register', (_: any, e: any) => ({ value: { tool: `mcp__needs-attention__${e.name}` } }))
   on('command.register', () => ({ value: { command: 'needs-attention' } }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   const delivered = () => calls.filter(c => c.cmd === 'delivered')
-  return { D, calls, submits, conversation, delivered, isAcked: () => acked }
+  return { D, calls, submits, appends, conversation, delivered, respond: () => { answered = true }, isAcked: () => acked }
 }
 
 async function start($: any, clock: any, polls: number) {
@@ -119,4 +138,30 @@ test('a delivery refused for want of a session is reported to the store, until o
   expect(h.isAcked()).toBe(true)
   await clock.advance(2000)
   expect(parked().at(-1)).toBe(false)
+})
+
+test('an AWS auth error under a successful pipeline posts and receives Done during the same Claude turn', async ($, on) => {
+  const clock = mock.clock(on)
+  const h = harness(on, { awsBlocker: true })
+  const error = 'An error occurred (ExpiredToken) when calling the GetCallerIdentity operation: original output'
+  on('tool.run', { tool: 'Bash' }, (_: any, e: any) => ({
+    result: { stdout: e.command.includes('|') ? error : 'identity', stderr: '', interrupted: false },
+  }))
+  await start($, clock, 2)
+  await $.turn.start({ turnId: 'active', text: 'Run the AWS task and continue with local tests' })
+  await $.tool.call({ tool: 'Bash', command: "aws sts get-caller-identity --query 'Account' 2>&1 | tail -5" })
+  const posted = h.calls.filter(c => c.cmd === 'publish').map(c => c.args)
+  expect(posted.length).toBe(1)
+  expect(posted[0]?.kind).toBe('action')
+  expect(posted[0]?.verify_command).toBe('aws sts get-caller-identity')
+  expect(JSON.stringify(posted).includes('original output')).toBe(false)
+
+  h.respond()
+  for (let i = 0; i < 3 && !h.isAcked(); i++) await clock.advance(2000)
+  expect(h.appends).toEqual([h.D.message])
+  expect(h.submits).toEqual([])
+  expect(h.delivered().map(call => call.args.via)).toEqual(['append-mid-turn'])
+
+  await $.tool.call({ tool: 'Bash', command: 'aws sts get-caller-identity' })
+  expect(h.calls.find(c => c.cmd === 'observe')?.args.ok).toBe(true)
 })

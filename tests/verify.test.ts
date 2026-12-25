@@ -1,5 +1,6 @@
 // The mod credits a lane's check only from its own exact, foreground, completed Bash run (aq-voc.9).
 import { expect, mock, test } from 'claude-code/testing'
+import { authFailureReported } from '../store/tools.mjs'
 
 const CHECK = 'fake-aws sts get-caller-identity'
 
@@ -13,7 +14,7 @@ function harness(on: any, bash: { isError?: boolean; result?: Record<string, unk
     if (cmd === 'sync') return ok({ ok: true, owner: true, now: '2026-11-10T00:00:00Z', requests: [], pending: [], watch: [{ id: 'nk-v', verify_command: CHECK }] })
     return ok({ ok: true, matched: [] })
   })
-  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, ...(bash.result ?? {}) }, ...(bash.isError ? { isError: true } : {}) }))
+  on('tool.run', { tool: 'Bash' }, () => ({ result: { stdout: '', stderr: '', interrupted: false, ...(bash.result ?? {}) }, ...(bash.isError ? { isError: true } : {}) }))
   on('session.id', () => ({ value: 's-test' }))
   on('env.get', (_: any, e: any) => ({ value: e.name === 'AQ_LANE' ? 'lane-v' : undefined }))
   on('tool.register', (_: any, e: any) => ({ value: { tool: `mcp__needs-attention__${e.name}` } }))
@@ -61,4 +62,10 @@ test('the exact check failing is observed as a failure', async ($, on) => {
   const obs = await run($, on, CHECK, {}, { isError: true })
   expect(obs.length).toBe(1)
   expect(obs[0].ok).toBe(false)
+})
+
+test('AWS request and SSO expiry diagnostics can reach a successful pipeline', () => {
+  expect(authFailureReported('An error occurred (RequestExpired) when calling the ListBuckets operation', false)).toBe(true)
+  expect(authFailureReported('The SSO session associated with this profile has expired or is otherwise invalid.', false)).toBe(true)
+  expect(authFailureReported('Token has expired is an example error', false)).toBe(false)
 })
