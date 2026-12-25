@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.11.0 — 2026-12-25
+
+Claude Code can request a push review from Needs Attention. The card shows the repository,
+remote, branch and exact commit. Choose **Push this commit** in the requesting terminal to
+approve that push with Claude Code's native consent and tool permissions. The card shows
+whether the push completed or needs a new review.
+
 ## 1.10.0 — 2026-12-24
 
 With automatic cards enabled, a clear AWS credential failure raises a refresh card when the
