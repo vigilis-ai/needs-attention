@@ -17,7 +17,7 @@
 //  - draws the "Needs Attention" pane.
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
-import { attestPushPrompt, clearPushApproval, completePushTurn, guardPushCall, isReviewedPush, pushApprovalTool, registerPushApproval, renderPushApproval, runReviewedPush, startPushTurn } from './push-approval.tsx'
+import { rejectUnapprovedPushPrompt, clearPushApproval, completePushTurn, guardPushCall, isReviewedPush, pushApprovalTool, registerPushApproval, renderPushApproval, runReviewedPush, startPushTurn } from './push-approval.tsx'
 
 import type { NkRequest, NkSnapshot, NkLane } from '../types'
 import { endingTail, leftNote, itemsOfTurn, missedCardOf, openLineOf, parseBriefLine, withoutOpenLine, replacedBy, settledBy, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
@@ -1845,7 +1845,7 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
-    const drop = attestPushPrompt(e, next.origin.isByPerson === true)
+    const drop = rejectUnapprovedPushPrompt(e, next.origin.isByPerson === true)
     if (drop) return drop
     // Still setting up: wait briefly, then let the prompt go without the guidance.
     if (!(await whenReady($)) || dormant) return next(e)

@@ -76,16 +76,22 @@ test('a remote with credentials and arbitrary refspecs cannot make a push card',
 })
 
 
-test('an unattested pane press cannot authorize the proposed push', async ($, on) => {
+test('the terminal press binds one push to its own turn and rejects mutations and replays', async ($, on) => {
   const h = await open($, on)
   await h.propose()
   await h.ui.press({ key: 'approve-push' })
-  expect(await h.ui.find({ type: 'Text', text: 'Claude could not verify this approval. Ask for a new card in the requesting terminal.' })).toBeDefined()
+  expect(h.submitted.length).toBe(1)
   const text = h.submitted[0] ?? ''
   const command = text.split('\n').find(line => line.startsWith('git -C ')) ?? ''
   expect(command).toContain(COMMIT + ':refs/heads/feature/demo')
   expect(command).toContain('-c push.pushOption=')
-  await $.turn.start({ text, turnId: 'push-turn' })
   expect((await $.tool.call({ tool: 'Bash', command })).deny).toContain('Only the exact push reviewed')
-  expect(h.reachedBash).toEqual([])
+  await $.turn.start({ text, turnId: 'push-turn' })
+  const modified = await $.tool.call({ tool: 'Bash', command: command.replace('feature/demo', 'main') })
+  expect(modified.deny).toContain('Only the exact push reviewed')
+  const executed = await $.tool.call({ tool: 'Bash', command })
+  expect(executed.deny).toBeUndefined()
+  expect(await h.ui.find({ type: 'Text', text: 'Push completed.' })).toBeDefined()
+  expect((await $.tool.call({ tool: 'Bash', command })).deny).toContain('Only the exact push reviewed')
+  expect(h.reachedBash).toEqual([command])
 })

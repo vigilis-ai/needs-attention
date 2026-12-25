@@ -16,7 +16,6 @@ type Review = {
   session: string
   command: string
   text: string
-  attested?: true
   turn?: string
   called?: true
 }
@@ -81,12 +80,12 @@ async function approve($: any, id: string) {
   try {
     const submitted = await $.prompt.submit({
       text: request.text,
+      asUser: true,
       consent: 'I pressed Push this commit for ' + request.card.commit + ' in ' + request.card.root +
         ' to ' + request.card.url + ' branch ' + request.card.branch + '.',
     })
-    if (submitted?.drop || !request.attested) {
-      diag.note('push-review', 'host did not attest the approval')
-      await finish($, request, 'closed', 'Claude could not verify this approval. Ask for a new card in the requesting terminal.')
+    if (submitted?.drop) {
+      await finish($, request, 'closed', 'Claude did not accept the approval prompt. Ask for a new push card.')
     }
   } catch {
     await finish($, request, 'closed', 'Claude could not accept this approval. Ask for a new push card.')
@@ -111,6 +110,13 @@ export function pushApprovalTool($: any) {
 }
 
 export function registerPushApproval(on: Parameters<Register>[0]) {
+  on('ui.press', { element: 'approve-push' }, ($, e, next) => {
+    if (e.surface === 'terminal' && e.component === 'Pane' && e.requestId === 'needs-attention' &&
+        next.origin.plugin === 'engine' && next.origin.tier === 'core') return next(e)
+    void $.ui.toast('Approve this push from the requesting terminal.')
+    return { element: e.element }
+  })
+
   on('tool.run', { tool: 'mcp__needs-attention__attention_request_push' }, async ($, e) => {
     const input = e as { remote?: string; branch?: string; agentId?: string }
     if (input.agentId !== undefined) return { result: 'Ask for the push review from the main conversation.' }
@@ -136,19 +142,20 @@ export function registerPushApproval(on: Parameters<Register>[0]) {
   })
 }
 
-export function attestPushPrompt(e: any, isByPerson: boolean) {
+export function rejectUnapprovedPushPrompt(e: any, isByPerson: boolean) {
   if (!isReviewedPush(e.text)) return
   const request = review
-  if (!request || e.text !== request.text || request.card.status !== 'approved' || request.attested || !isByPerson ||
-      Date.now() >= request.card.expires)
+  if (!request || e.text !== request.text || request.card.status !== 'approved' || request.turn ||
+      !isByPerson || Date.now() >= request.card.expires)
     return { drop: 'This push requires a new approval in the requesting terminal.' }
-  request.attested = true
-  diag.note('push-review', 'host attested the approval')
-  return
 }
 
 export function startPushTurn(e: any) {
-  if (review?.attested && e.agentId === undefined && e.text === review.text) review.turn = e.turnId
+  if (review?.card.status === 'approved' && !review.turn && e.agentId === undefined &&
+      e.text === review.text && Date.now() < review.card.expires) {
+    review.turn = e.turnId
+    diag.note('push-review', 'reviewed push turn started')
+  }
 }
 
 export function isReviewedPush(command: unknown) {
@@ -160,7 +167,7 @@ export async function guardPushCall($: any, e: any, next: any) {
   const command = e.tool === 'Bash' ? e.command : ''
   const marked = PUSH_MARK.test(command)
   if (!marked && (!request?.turn || e.agentId !== undefined)) return next(e)
-  if (!request?.turn || !request.attested || request.called || e.agentId !== undefined || command !== request.command)
+  if (!request?.turn || request.called || e.agentId !== undefined || command !== request.command)
     return { deny: 'Only the exact push reviewed in Needs Attention can run in this approval turn.' }
   if (e.run_in_background === true || e.dangerouslyDisableSandbox === true)
     return { deny: 'The reviewed push must run in the foreground with normal sandbox permissions.' }
@@ -174,7 +181,7 @@ export async function guardPushCall($: any, e: any, next: any) {
 export async function runReviewedPush($: any, e: any, next: any) {
   if (!PUSH_MARK.test(e.command)) return next(e)
   const request = review
-  if (!request?.attested || !request.called || e.command !== request.command)
+  if (!request?.turn || !request.called || e.command !== request.command)
     return { deny: 'This push no longer has a live Needs Attention approval.' }
   if (!(await matchesReview($, request).catch(() => false)) || review !== request) {
     await finish($, request, 'closed', 'The repository, commit, remote or session changed. Ask for a new review.')
