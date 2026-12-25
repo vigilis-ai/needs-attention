@@ -50,7 +50,7 @@ async function inspect($: any, remote: string, branch: string) {
 
 function commandFor(p: PushCard) {
   return ['git', '-C', quote(p.root), '-c', 'remote.' + p.remote + '.mirror=false',
-    '-c', 'needsattention.approval=' + p.id,
+    '-c', 'push.pushOption=', '-c', 'needsattention.approval=' + p.id,
     'push', '--no-force', '--no-mirror', '--no-tags', '--no-follow-tags', '--recurse-submodules=no',
     '--', quote(p.remote), quote(p.commit + ':refs/heads/' + p.branch)].join(' ')
 }

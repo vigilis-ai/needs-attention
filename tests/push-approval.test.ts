@@ -84,6 +84,7 @@ test('an unattested pane press cannot authorize the proposed push', async ($, on
   const text = h.submitted[0] ?? ''
   const command = text.split('\n').find(line => line.startsWith('git -C ')) ?? ''
   expect(command).toContain(COMMIT + ':refs/heads/feature/demo')
+  expect(command).toContain('-c push.pushOption=')
   await $.turn.start({ text, turnId: 'push-turn' })
   expect((await $.tool.call({ tool: 'Bash', command })).deny).toContain('Only the exact push reviewed')
   expect(h.reachedBash).toEqual([])
