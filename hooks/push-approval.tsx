@@ -222,8 +222,8 @@ export async function renderPushApproval($: any, { Box, Text, Button }: any, key
       {canApprove && <Box flexDirection="row" columnGap={1}>
         <Button key="approve-push" variant="primary" {...(keyOnly ? { plain: true, hotkey: 'p' } : {})}
           label={keyOnly ? 'p: Push this commit' : 'Push this commit'} onPress={() => approve($, p.id)} />
-        <Button key="cancel-push" {...(keyOnly ? { plain: true, hotkey: 'x' } : {})}
-          label={keyOnly ? 'x: Cancel push' : 'Cancel push'} onPress={() => {
+        <Button key="cancel-push" {...(keyOnly ? { plain: true, hotkey: 's' } : {})}
+          label={keyOnly ? 's: Cancel push' : 'Cancel push'} onPress={() => {
             const request = review
             if (request?.card.id === p.id && request.card.status === 'review')
               return finish($, request, 'closed', 'Push cancelled.')
