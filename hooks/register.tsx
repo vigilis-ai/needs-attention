@@ -17,6 +17,7 @@
 //  - draws the "Needs Attention" pane.
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
+import { attestPushPrompt, clearPushApproval, completePushTurn, guardPushCall, isReviewedPush, pushApprovalTool, registerPushApproval, renderPushApproval, runReviewedPush, startPushTurn } from './push-approval.tsx'
 
 import type { NkRequest, NkSnapshot, NkLane } from '../types'
 import { endingTail, leftNote, itemsOfTurn, missedCardOf, openLineOf, parseBriefLine, withoutOpenLine, replacedBy, settledBy, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
@@ -1343,8 +1344,9 @@ async function wake($: any) {
         },
       },
     })
-    trace.record('startup: register 5 tools', trace.tick() - tRegister)
-    trace.startupStep('5 tools registered', trace.tick() - tRegister)
+    await pushApprovalTool($)
+    trace.record('startup: register tools', trace.tick() - tRegister)
+    trace.startupStep('tools registered', trace.tick() - tRegister)
     await $.command.register({ name: 'needs-attention', description: 'Open the Needs Attention pane · missed: raise a card from the last reply · dismiss <id…> [--reason …]: close named cards after you confirm in the pane · review: labelled examples waiting · stats [days]: insights in the pane (--text, --json) · pause / resume: stop and restart cards and sending for this session · doctor: check this session\'s broker edge · doctor --roundtrip: test the whole loop · trace: where this mod spends time (load, polls, hooks) · update: install the newest version and reload this session' })
     trace.startupStep('command registered')
     if (isPaneLane) {
@@ -1495,6 +1497,7 @@ async function renderPane($: any, e: any) {
     return `waiting on you (${where})`
   }
 
+  const pushApproval = await renderPushApproval($, { Box, Text, Button }, keyOnly, surface)
   const open = paneOrder(requestsInView(snap.requests, view, repo), now)
   const gone = open.filter(r => isGone(r, now))
   // A pane shorter than its cards scrolls, and only while focused, so a long situation pushed the
@@ -1606,7 +1609,8 @@ async function renderPane($: any, e: any) {
   // Outside fullscreen the confirm box takes the card's place, so it waits for an open reply.
   const isReplying = keyOnly && !!selected && replying === selected.id
   const pending = staged.length && !isReplying ? pendingRef : null
-  const waiting = open.filter(r => r.kind !== 'approval' && r.state === 'awaiting_human' && !isGone(r, now)).length
+  const waiting = open.filter(r => r.kind !== 'approval' && r.state === 'awaiting_human' && !isGone(r, now)).length + (pushApproval?.waiting ? 1 : 0)
+  const openCount = open.length + (pushApproval?.live ? 1 : 0)
   // null: not read yet (a pane opened without /needs-attention); show it rather than hide it.
   const help = (await read($, showHelp)) !== false
   // Per view: how many cards wait on the person (shown as !N) and how many are open at all (none: grey).
@@ -1654,7 +1658,7 @@ async function renderPane($: any, e: any) {
         <Text bold>Needs Attention</Text>
         {freshness.running && <Text dimColor>{` ${freshness.running}`}</Text>}
         <Text dimColor> · </Text>
-        <Text color={waiting ? 'yellow' : 'green'}>{`${waiting} awaiting you · ${open.length} open`}</Text>
+        <Text color={waiting ? 'yellow' : 'green'}>{`${waiting} awaiting you · ${openCount} open`}</Text>
         {gone.length > 0 && <Text color="magenta">{` · ${gone.length} from sessions not seen for a day`}</Text>}
         <Text dimColor> · {shortLane}{isOwner ? '' : ' (not owner)'}</Text>
       </Text>
@@ -1739,7 +1743,8 @@ async function renderPane($: any, e: any) {
         <Text dimColor>ctrl+x tab: answer here (number keys pick, r reply, f defer, arrows scroll) · Esc: back to the prompt · ctrl+x x: close</Text>
       )}
       {note && <Text color="yellow">{note}</Text>}
-      {open.length === 0 && <Text dimColor>{view === 'lane' ? 'Nothing needs you in this lane.' : repo ? `Nothing needs you in ${repo}.` : 'Nothing needs you across all lanes.'}</Text>}
+      {pushApproval?.element}
+      {!pushApproval && open.length === 0 && <Text dimColor>{view === 'lane' ? 'Nothing needs you in this lane.' : repo ? `Nothing needs you in ${repo}.` : 'Nothing needs you across all lanes.'}</Text>}
       {!(keyOnly && pending) && shown.map(card)}
       {keyOnly && !pending && open.length > 1 && open.map(r => (
         <Text key={`row-${r.id}`} wrap="truncate-end" dimColor={r !== selected}>{`${r === selected ? '›' : ' '} ${r.kind} · ${stripMd(r.title)} · ${isGone(r, now) ? 'session not seen for a day' : (STATE[r.state]?.[0] ?? r.state).toLowerCase()}`}</Text>
@@ -1749,6 +1754,8 @@ async function renderPane($: any, e: any) {
 }
 
 export const register: Register = on => {
+  registerPushApproval(on)
+
   on('session.start', async ($, e, next) => {
     trace.startupBegin()
     const tHook = trace.tick()
@@ -1766,6 +1773,7 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
+    await clearPushApproval($)
     if (dormant) return next(e)
     // The session ends: its open items go to the person on a wrap-up card now, not after the quiet half hour.
     if (e.reason !== 'clear' && itemsOn && isOwner && lane) await aq($, 'wrapup', { lane, token, ended: true }).catch(() => {})
@@ -1780,6 +1788,7 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
+    startPushTurn(e)
     if (dormant) {
       if (e.agentId === undefined) await rescope($, await $.session.cwd().catch(() => ''))
       if (dormant) return next(e)
@@ -1793,6 +1802,7 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
+    await completePushTurn($, e.turnId)
     if (dormant) return next(e)
     const done = await next(e)
     const t0 = trace.tick()
@@ -1835,6 +1845,8 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
+    const drop = attestPushPrompt(e, next.origin.isByPerson === true)
+    if (drop) return drop
     // Still setting up: wait briefly, then let the prompt go without the guidance.
     if (!(await whenReady($)) || dormant) return next(e)
     if (e.command) return next(e)
@@ -1891,12 +1903,13 @@ export const register: Register = on => {
   on('tool.call', async ($, e: any, next: any) => {
     if (brokerOnly(String(e.tool ?? '')) && next.origin?.plugin !== 'needs-attention')
       return { deny: 'Only a person answers Needs Attention asks, from the pane, the board or Claude Duet. Leave it for them.' }
-    return next(e)
-  }).catch(($, e, next) => next(e))
+    return guardPushCall($, e, next)
+  }).catch(($, e, next) => 'command' in e && isReviewedPush(e.command)
+    ? { deny: 'Needs Attention could not verify this push approval.' } : next(e))
 
   on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
     if (dormant) return next(e)
-    const r: any = await next(e)
+    const r: any = await runReviewedPush($, e, next)
     trace.count('Bash results inspected')
     if (r.deny !== undefined) return r
     const failed = r.isError === true
@@ -1932,7 +1945,8 @@ export const register: Register = on => {
       }
     }
     return { ...r, context: [...(r.context ?? []), hint] }
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => 'command' in e && isReviewedPush(e.command)
+    ? { deny: 'Needs Attention could not verify this push approval.' } : next(e))
 
   on('tool.run', { tool: 'mcp__needs-attention__attention_publish' }, async ($, e) => {
     if (!isOwner) return notOwnerResult($)

@@ -3,7 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 // The beads workflow, pinned. A lane launched with AQ_LANE (bin/aq-lane, bin/needs-attention)
 // and no personal profile must keep working exactly as in 0.10.2 while new, opt-in behaviour
 // is added for other ways of working. Tighten these only on purpose.
-const TOOLS = ['attention_publish', 'attention_claim', 'attention_resolve', 'attention_status', 'attention_propose_dismiss']
+const TOOLS = ['attention_publish', 'attention_claim', 'attention_resolve', 'attention_status', 'attention_propose_dismiss', 'attention_request_push']
 const PUBLISH_REQUIRED = ['kind', 'title', 'ask', 'blocked', 'continues', 'defer_consequence']
 
 function fixture(on: any) {
@@ -36,7 +36,7 @@ async function start($: any, f: any) {
   await f.clock.advance(2000)
 }
 
-test('an AQ_LANE launch registers the same tools and publish schema as 0.10.2, and the /needs-attention command', async ($, on) => {
+test('an AQ_LANE launch preserves the original tools and publish schema, and the /needs-attention command', async ($, on) => {
   const f = fixture(on)
   await start($, f)
   expect(f.tools.map(t => t.name)).toEqual(TOOLS)

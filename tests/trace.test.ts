@@ -31,7 +31,7 @@ test('trace shows the startup timeline, the store calls it timed and the spawn c
   const r: any = await ($ as any).command.run({ command: 'needs-attention', args: 'trace' })
   expect(r.text.split('\n')[0]).toStartWith('Needs Attention trace — module loaded')
   expect(r.text).toContain('session.start entered')
-  expect(r.text).toContain('5 tools registered')
+  expect(r.text).toContain('tools registered')
   expect(r.text).toContain('first queue sync done')
   expect(r.text).toContain('Claude Code and plugins beneath returned')
   expect(r.text).toContain('store: sync')
