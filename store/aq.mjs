@@ -86,7 +86,7 @@ function enableWal(db, budgetMs = 15000) {
 
 // Bump with every change to the tables or migrations below. A store already at this version (or a
 // newer one, written by a newer copy of the mod) skips the schema check and its write lock.
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 7
 
 // Every session starts a store process every few seconds. node:sqlite has no
 // SQLITE_FCNTL_PERSIST_WAL, so the last connection to close checkpointed the WAL and deleted
@@ -192,6 +192,10 @@ export function open(path = dataPaths().db, { readOnly = false } = {}) {
     // the background runs on and keeps its lane, but can neither reach a broker nor take an answer.
     // It says so itself with each sync; cleared the moment it stops saying so.
     add('lanes', 'parked_at')
+    // Open items (7). left_out: the last open items block the agent wrote did not name the item. A
+    // block is the agent's own list of what is open, so the item is finished, reworded or forgotten,
+    // and the agent is asked which at once (items-raise), not after turns of silence.
+    add('items', 'left_out', 'INTEGER DEFAULT 0')
     if (Number(db.prepare('PRAGMA user_version').get().user_version) < SCHEMA_VERSION) db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
   })
   return db
@@ -322,8 +326,22 @@ export function marker(id, rev, redelivered = 0, recheck = 0) {
   return `[needs-attention ${id} rev ${rev}${recheck ? ` recheck ${recheck}` : ''}${redelivered ? ` redelivery ${redelivered}` : ''}]`
 }
 
+// What the person's answer to a wrap-up card left this lane to do, said in the answer itself. The
+// turn an answer starts is the mod's, and the session's list comes back only with a message the
+// person types: without this, a session whose proposals were accepted was told to wait for one.
+// Read when the answer is delivered, so an item settled since is not on it.
+function wrapupAnswer(db, r) {
+  const mine = db ? wrapupItems(db, r.id).filter(i => i.lane === r.lane && i.state === 'open') : []
+  const agreed = mine.filter(i => i.accepted), rest = mine.filter(i => !i.accepted)
+  const still = rest.length ? ` Still open, with no go-ahead: ${rest.map(i => i.id).join(', ')}.` : ''
+  if (!agreed.length) return `Items they dropped are closed. They gave no go-ahead for the others.${still} Nothing to start now. This card closes by itself.`
+  return `Items they dropped are closed. They gave the go-ahead for ${agreed.length === 1 ? 'this one' : 'these'}: start now, in this turn, ` +
+    `and settle each with attention_item once it is done or filed.\n${agreed.map(i => `- ${i.id}: ${i.text} (${i.proposal === 'file' ? 'file it' : 'do it'})`).join('\n')}\n` +
+    `${still ? `${still.trim()} ` : ''}This card closes by itself.`
+}
+
 // r: the request joined with this lane's row (check, blocked, redelivery, claim).
-function message(r) {
+function message(r, db) {
   if (r.kind === 'approval') return APPROVAL_DISABLED
   const redelivery = r.redelivered
     ? ` REDELIVERY: this answer already reached an earlier session of lane ${r.lane} at ${r.delivered_at}, which ended before closing it; that session may already have acted on it, so check the current state before acting.`
@@ -337,8 +355,7 @@ function message(r) {
   if (r.source === 'wrap-up')
     return r.response === 'defer'
       ? `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user deferred the wrap-up of this session's open items; they stay open. No need to call attention_resolve.`
-      : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered the wrap-up of this session's open items: "${r.response_text ?? ''}". ` +
-        'Items they dropped are closed; the ones they agreed to come back with their next message, marked agreed: do or file those. This card closes by itself.'
+      : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered the wrap-up of this session's open items: "${r.response_text ?? ''}". ${wrapupAnswer(db, r)}`
   const ack = ` When you have acted on it, call attention_resolve with id ${r.id}.`
   if (r.response === 'defer')
     return (
@@ -981,7 +998,7 @@ const commands = {
   pending(db, a) {
     const rows = db.prepare(`${LANE_JOIN} WHERE l.lane = ? AND r.kind != 'approval' AND r.state != 'superseded' AND l.outcome = 'open'
       AND (l.delivery = 'pending' OR (l.delivery = 'recheck' AND l.recheck_at <= ?)) ORDER BY r.responded_at`).all(a.lane, now())
-    return { ok: true, deliveries: rows.map(r => ({ id: r.id, rev: r.delivery_rev, marker: marker(r.id, r.delivery_rev, r.redelivered, r.recheck_failures), kind: r.kind, response: r.response, message: message({ ...r, rev: r.delivery_rev }) })) }
+    return { ok: true, deliveries: rows.map(r => ({ id: r.id, rev: r.delivery_rev, marker: marker(r.id, r.delivery_rev, r.redelivered, r.recheck_failures), kind: r.kind, response: r.response, message: message({ ...r, rev: r.delivery_rev }, db) })) }
   },
 
   delivered(db, a) {
@@ -1124,15 +1141,21 @@ const commands = {
       for (const x of Array.isArray(a.again) ? a.again : []) {
         const id = String(x?.id ?? x)
         // Its own item, or one agreed in this folder that it took over from an ended session.
-        const r = db.prepare(`UPDATE items SET reraised = reraised + 1, unlisted = 0, touched_at = ?, proposal = COALESCE(?, proposal) WHERE id = ? AND state = 'open'
+        const r = db.prepare(`UPDATE items SET reraised = reraised + 1, unlisted = 0, left_out = 0, touched_at = ?, proposal = COALESCE(?, proposal) WHERE id = ? AND state = 'open'
           AND (lane = ? OR (accepted = 1 AND cwd = ? AND lane != ?))`).run(t, proposalOf(x?.proposal), id, a.lane, a.cwd ?? '', a.lane)
         if (r.changes) { event(db, null, a.lane, 'item_reraised', { item: id }); named.push(id) }
       }
       // The turn ended without naming these: counted, so the agent is shown which it stopped naming
       // (itemsText). It closes nothing. The host calls this for every turn that ends while the lane
       // has open items, also one with no items block; an older host only when there was a block.
-      db.prepare(`UPDATE items SET unlisted = COALESCE(unlisted, 0) + 1 WHERE lane = ? AND state = 'open' AND id NOT IN (${named.map(() => '?').join(',') || "''"})`).run(a.lane, ...named)
-      return { ok: true, raised }
+      const others = `lane = ? AND state = 'open' AND id NOT IN (${named.map(() => '?').join(',') || "''"})`
+      db.prepare(`UPDATE items SET unlisted = COALESCE(unlisted, 0) + 1 WHERE ${others}`).run(a.lane, ...named)
+      // The turn ended with a block, and these open items are not on it: returned once each, for the
+      // host to ask the agent about now, and marked so the list given back keeps saying so until the
+      // agent lists the item again or settles it. A turn with no block is not a list, and asks nothing.
+      const left = named.length ? db.prepare(`SELECT id, text FROM items WHERE ${others} AND COALESCE(left_out, 0) = 0 ORDER BY raised_at`).all(a.lane, ...named) : []
+      for (const i of left) db.prepare('UPDATE items SET left_out = 1 WHERE id = ?').run(i.id)
+      return { ok: true, raised, left_out: left }
     })
   },
   // A lane's open items, or every lane's with all; closed ones too with closed.

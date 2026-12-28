@@ -23,7 +23,7 @@ import type { NkRequest, NkSnapshot, NkLane } from '../types'
 import { endingTail, leftNote, itemsOfTurn, missedCardOf, openLineOf, parseBriefLine, withoutOpenLine, replacedBy, settledBy, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
 import type { TurnEndCard } from './detect.ts'
 import * as trace from './trace.ts'
-import { AUTH_HINT, authFailureReported, awsCredentialAction, credentialCardHint, openActionForCheck, briefPrompt, publishSchema, itemsPrompt, itemsText, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tools.mjs'
+import { AUTH_HINT, authFailureReported, awsCredentialAction, credentialCardHint, openActionForCheck, briefPrompt, publishSchema, itemsPrompt, itemsText, leftOutText, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tools.mjs'
 import { edge as EDGE } from '../edges/active.mjs'
 import * as diag from './diag.ts'
 import { dismissNote, matchDismiss, parseDismissArgs } from './dismiss.ts'
@@ -203,15 +203,32 @@ async function postTurnEndCard($: any, text: string) {
 // The items a turn ended with: new ones raised, repeated ones counted (docs/scenarios.md, Open items).
 // A turn that ends without the block is recorded too while the lane has open items: the store counts
 // the turns an item went unnamed, so the agent is shown the ones it stopped naming.
-async function recordItems($: any, text: string) {
+// Returns the open items a block left off, for the agent to be asked about (askLeftOut). `asked`: the
+// turn that just ended was that question's own, started by the mod: its one-line reply is not a turn
+// that went by without naming the items, so with no block it is not counted.
+async function recordItems($: any, text: string, asked = false): Promise<{ id: string; text: string }[]> {
   const texts = openLineOf(text)
-  if (!texts.length && !openItems) return
+  if (!texts.length && (!openItems || asked)) return []
   const open = await aq($, 'items', { lane, cwd })
   const { raise, again } = itemsOfTurn(open.ok ? open.items : [], texts)
   const res = await aq($, 'items-raise', { lane, token, session: await $.session.id(), cwd, raise, again })
-  if (!res.ok) diag.note('items', `not recorded: ${res.error}`)
+  if (!res.ok) { diag.note('items', `not recorded: ${res.error}`); return [] }
   // Until the next sync counts them.
-  else openItems = Math.max(openItems, raise.length + again.length)
+  openItems = Math.max(openItems, raise.length + again.length)
+  return Array.isArray(res.left_out) ? res.left_out : []
+}
+
+// A turn ended with an open items block that leaves open items off it. Only the agent knows whether
+// that work is finished, so it is asked now, in a short turn of its own, while the person's count and
+// their wrap-up card can still be put right (docs/scenarios.md, Open items, Grooming). Once per item:
+// the store hands each one over a single time. A pause keeps the mod out of the conversation, and an
+// ask the host drops is not repeated: the item is marked in the list given back with the next message.
+let askedLeftOut = false
+function askLeftOut($: any, left: { id: string; text: string }[]) {
+  if (!left.length || paused) return
+  askedLeftOut = true
+  const failed = () => { askedLeftOut = false }
+  void Promise.resolve().then(() => $.prompt.submit({ text: leftOutText(left) })).then((r: any) => { if (r && 'drop' in r && r.drop) failed() }, failed)
 }
 
 // Publish an end-of-turn card and keep the reply it came from in the local store, so the person
@@ -1823,8 +1840,10 @@ export const register: Register = on => {
       }
       if (e.reason === 'answer' && !publishedThisTurn && isOwner && lane && typeof e.answer === 'string')
         await postTurnEndCard($, e.answer).catch(() => {})
+      const asked = askedLeftOut
+      askedLeftOut = false
       if (e.reason === 'answer' && itemsOn && isOwner && lane && typeof e.answer === 'string')
-        await recordItems($, e.answer).catch(() => {})
+        askLeftOut($, await recordItems($, e.answer, asked).catch(() => []))
     }
     trace.record('hook: turn.complete (after the turn)', trace.tick() - t0)
     return done

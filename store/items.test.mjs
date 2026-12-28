@@ -91,6 +91,41 @@ test('the session ends: one wrap-up card lists its items with the proposals; acc
   assert.equal(card(id).state, 'resolved', 'the ended session cannot take the answer: the card closes')
 })
 
+test('the answer to a live session\'s wrap-up card names what it has the go-ahead for, so the turn it starts does the work', () => {
+  itemsOn()
+  live('web')
+  const [a, b, c, d] = aq('items-raise', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w',
+    raise: [{ text: 'Homepage map cards', proposal: 'do' }, { text: 'The paper size bug', proposal: 'file' }, { text: 'Rename the helper', proposal: 'drop' }, 'Check the camera lens'] }).raised
+  const { id } = aq('wrapup', { lane: 'web', token: 't-web' }) // not ended: the session keeps its lane and takes the answer
+  aq('respond', { id, rev: card(id).rev, response: 'reply', text: 'Accept the proposals' })
+  const said = () => aq('pending', { lane: 'web' }).deliveries.find(x => x.id === id)?.message
+  assert.match(said(), /the user answered the wrap-up of this session's open items: "Accept the proposals"/)
+  assert.match(said(), /go-ahead for these: start now, in this turn/)
+  assert.ok(said().includes(`- ${a}: Homepage map cards (do it)\n- ${b}: The paper size bug (file it)\n`))
+  assert.doesNotMatch(said(), /Rename the helper/, 'dropped: closed, and not named')
+  assert.ok(said().includes(`Still open, with no go-ahead: ${d}.`), 'no proposal: nothing was accepted for it')
+  assert.doesNotMatch(said(), /next message/)
+  // Settled before the answer is taken: no longer on it.
+  aq('item-settle', { id: a, lane: 'web', token: 't-web', state: 'done' })
+  assert.match(said(), /go-ahead for this one/)
+  assert.doesNotMatch(said(), /Homepage map cards/)
+  assert.equal(item(c).state, 'dropped')
+})
+
+test('a wrap-up card kept open, or answered with drops alone, starts nothing', () => {
+  itemsOn()
+  live('web')
+  const [a, b] = aq('items-raise', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w',
+    raise: [{ text: 'Homepage map cards', proposal: 'do' }, { text: 'Rename the helper', proposal: 'drop' }] }).raised
+  const { id } = aq('wrapup', { lane: 'web', token: 't-web' }) // not ended: the session keeps its lane and takes the answer
+  aq('respond', { id, rev: card(id).rev, response: 'reply', text: 'Keep them all open' })
+  const said = aq('pending', { lane: 'web' }).deliveries.find(x => x.id === id).message
+  assert.match(said, /They gave no go-ahead for the others\. Still open, with no go-ahead: /)
+  assert.ok(said.includes(a) && said.includes(b))
+  assert.match(said, /Nothing to start now/)
+  assert.doesNotMatch(said, /start now, in this turn/)
+})
+
 test('a reply settles items one by one; agreed items of an ended session go to the next session in that folder', async () => {
   itemsOn()
   live('web')
@@ -656,19 +691,62 @@ test('turns that end without naming an open item are counted, and the list given
   assert.doesNotMatch(text, new RegExp(`${b}: Tidy the notes \\(`))
   assert.match(text, /settle it as duplicate with duplicate_of/)
   assert.equal(item(a).state, 'open', 'counting closes nothing')
-  raise([], [a])
+  raise([], [a, b, c])
   assert.equal(item(a).unlisted, 0, 'named again')
-  assert.doesNotMatch(itemsText(aq('items', { lane: 'web' }).items, 'web'), /not listed|duplicate/)
+  assert.doesNotMatch(itemsText(aq('items', { lane: 'web' }).items, 'web'), /not listed|left off|duplicate/)
+})
+
+test('a block that leaves an open item off it hands the item over once, and the list given back says so until it is listed or settled', async () => {
+  const { itemsText, leftOutText, LEFT_OUT_HEAD } = await import('./tools.mjs')
+  live('web')
+  const [a, b] = raise(['Build the map view', 'Check the camera lens']).raised
+  assert.deepEqual(raise([], [a, b]).left_out, [], 'both listed')
+  assert.deepEqual(raise([], []).left_out, [], 'a turn with no block is not a list: nothing is asked')
+  // The agent finished the map and wrote a block without it.
+  const first = raise(['Phone filter sheet'], [b])
+  const [c] = first.raised
+  assert.deepEqual(first.left_out, [{ id: a, text: 'Build the map view' }])
+  assert.deepEqual(raise([], [b, c]).left_out, [], 'handed over with the block that first left it off, not again')
+  assert.equal(item(a).left_out, 1)
+  const left = raise(['Save as image'], [c]).left_out
+  assert.deepEqual(left, [{ id: b, text: 'Check the camera lens' }], 'only the one newly left off')
+  const ask = leftOutText(left)
+  assert.ok(ask.startsWith(LEFT_OUT_HEAD))
+  assert.match(ask, new RegExp(`- ${b}: Check the camera lens`))
+  assert.match(ask, /attention_item with done/)
+  assert.match(ask, /no closing block and no question/)
+  const text = itemsText(aq('items', { lane: 'web' }).items, 'web')
+  assert.match(text, new RegExp(`${a}: Build the map view \\(not listed at the end of your last 4 turns\\)`), 'after three turns the count says more')
+  assert.match(text, new RegExp(`${b}: Check the camera lens \\(left off your last open items block\\)`))
+  assert.doesNotMatch(text, new RegExp(`${c}: Phone filter sheet \\(`))
+  assert.match(text, /settle it done or filed if it is finished/)
+  assert.equal(item(a).state, 'open', 'being left off closes nothing')
+  // Listed again: no longer marked, and asked about again if a later block leaves it off.
+  const all = aq('items', { lane: 'web' }).items.map(i => i.id)
+  assert.deepEqual(raise([], all).left_out, [])
+  assert.equal(item(b).left_out, 0)
+  assert.deepEqual(raise([], all.filter(id => id !== b)).left_out.map(i => i.id), [b])
+  // Settled: off the list, so nothing more is said of it.
+  assert.equal(aq('item-settle', { id: a, lane: 'web', token: 't-web', state: 'done' }).ok, true)
+  assert.doesNotMatch(itemsText(aq('items', { lane: 'web' }).items, 'web'), /Build the map view/)
+})
+
+test('another lane\'s items are not left off a block of this one', () => {
+  live('web'); live('api')
+  raise(['Update the toolkit'])
+  const [x] = raise(['Tidy the notes'], [], 'api').raised
+  assert.deepEqual(raise(['File the resume gap'], [], 'api').left_out, [{ id: x, text: 'Tidy the notes' }])
+  assert.equal(aq('items', { lane: 'web' }).items[0].left_out, 0)
 })
 
 test('a store written before items could be duplicates gets the columns', async () => {
   live('web')
   const { DatabaseSync } = await import('node:sqlite')
   const d = new DatabaseSync(db)
-  d.exec('ALTER TABLE items DROP COLUMN unlisted; ALTER TABLE items DROP COLUMN duplicate_of; PRAGMA user_version=4')
+  d.exec('ALTER TABLE items DROP COLUMN unlisted; ALTER TABLE items DROP COLUMN duplicate_of; ALTER TABLE items DROP COLUMN left_out; PRAGMA user_version=4')
   d.prepare("INSERT INTO items (id, lane, session, cwd, text, raised_at) VALUES ('it-aaaaaa', 'web', 's', '/w', 'Old item', ?)").run(new Date().toISOString())
   d.close()
   assert.equal(aq('items', { lane: 'web' }).items[0].unlisted, undefined, 'read as it is')
   const [b] = raise(['New item']).raised
-  assert.deepEqual([item('it-aaaaaa').unlisted, dup('it-aaaaaa', b).ok], [1, true])
+  assert.deepEqual([item('it-aaaaaa').unlisted, item('it-aaaaaa').left_out, dup('it-aaaaaa', b).ok], [1, 1, true])
 })

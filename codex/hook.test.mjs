@@ -258,7 +258,7 @@ test('with open_items, a turn\'s Open line is kept as items, given back with the
   hook('stop', { last_assistant_message: 'Merged.\n\n**Open:** Update the toolkit; File the resume gap', stop_hook_active: false })
   assert.equal(aq('items', { all: true }).items.length, 0, 'off: no items')
   profile({ auto_cards: true, open_items: true })
-  assert.match(ctx(hook('session-start', { source: 'startup' })), /\*\*Open items, nothing needed from you:\*\*/, 'the open items block is asked for')
+  assert.match(ctx(hook('session-start', { source: 'startup' })), /\*\*Open items, waiting for your go-ahead:\*\*/, 'the open items block is asked for')
   hook('stop', { last_assistant_message: 'Merged.\n\n**Open:** Update the toolkit; File the resume gap', stop_hook_active: false, turn_id: 'turn-2' })
   const its = aq('items', { all: true }).items
   assert.deepEqual(its.map(i => i.text), ['Update the toolkit', 'File the resume gap'])
@@ -287,6 +287,26 @@ test('Codex keeps a turn\'s items even when an answer is waiting, and marks the 
   assert.equal(out?.decision, 'block', 'the answer goes in first')
   assert.deepEqual(aq('items', { all: true }).items.map(i => [i.text, i.proposal]), [['Write the migration', 'do']])
   assert.equal(busy(), 0, 'the turn ended')
+})
+
+test('Codex holds a turn open once when its block leaves an open item off it; the card of that turn stands', async () => {
+  profile({ auto_cards: true, open_items: true })
+  const stop = (text, turn, held = false) => hook('stop', { last_assistant_message: text, stop_hook_active: held, turn_id: turn })
+  const items = () => aq('items', { all: true, closed: true }).items
+  assert.equal(stop('Planned.\n\n**Open:** Build the map view; Check the camera lens', 'turn-1'), null, 'nothing left off')
+  const out = stop('Built.\n\nShould I publish the help articles now?\n\n**Open:** Check the camera lens', 'turn-2')
+  assert.equal(out?.decision, 'block')
+  assert.match(out.reason, /leaves off an item that is still open/)
+  assert.match(out.reason, /- it-[0-9a-f]{6}: Build the map view/)
+  assert.doesNotMatch(out.reason, /camera lens/)
+  const cards = () => aq('list', {}).requests.filter(r => r.source === 'turn-end')
+  assert.deepEqual(cards().map(r => r.title), ['Should I publish the help articles now?'], 'the card is made before the turn is held')
+  const counted = items().map(i => i.unlisted)
+  assert.equal(stop('Settled it as done.', 'turn-2', true), null, 'held once: the turn ends')
+  assert.deepEqual(items().map(i => i.unlisted), counted, 'the one-line reply is not a turn that went by')
+  assert.equal(cards().length, 1)
+  assert.equal(stop('Done.\n\n**Open:** Check the camera lens', 'turn-3'), null, 'not asked about twice')
+  assert.match(ctx(hook('prompt', { prompt: 'what is left?' })), /Build the map view \(left off your last open items block\)/)
 })
 
 test('Codex counts the turns that end without naming an open item, and the agent closes one that repeats another', async () => {

@@ -5,7 +5,7 @@ import { itemsOfTurn, openLineOf, parseBriefLine, replyKind, turnEndCardOf, with
 import { briefPrompt, itemsPrompt } from '../store/tools.mjs'
 
 const DECISION = 'Low stock is never reported.\n\n**Decision needed:** Send a daily summary of low stock?\n1. (Recommended) Yes, by email to me\n2. Yes, on the shop page\n3. No, only when it runs out\n\n*prod, reversible · late · feature*'
-const ITEMS = 'Merged.\n\n**Open items, nothing needed from you:**\n- **Do:** Update the price list\n- **File:** The paper size bug; it needs an owner\n- **Drop:** Rename the helper'
+const ITEMS = 'Merged.\n\n**Open items, waiting for your go-ahead:**\n- **Do:** Update the price list\n- **File:** The paper size bug; it needs an owner\n- **Drop:** Rename the helper'
 const proposals = (text: string) => itemsOfTurn([], openLineOf(text)).raise.map(r => [r.text, r.proposal])
 
 test('a decision block makes the card: options in order, the recommended one named, the footer read', async () => {
@@ -35,7 +35,12 @@ test('a decision block is read however it drifts: spacing, emphasis, a wrapped o
 
 test('open items are read from the list, a single line and the old line, each with its proposal', async () => {
   expect(proposals(ITEMS)).toEqual([['Update the price list', 'do'], ['The paper size bug; it needs an owner', 'file'], ['Rename the helper', 'drop']])
+  expect(proposals('Merged.\n\n**Open item, waiting for your go-ahead:** Do: Update the price list')).toEqual([['Update the price list', 'do']])
+  // The heading before 1.11.1, from a session still running, and one whose words have drifted.
+  expect(proposals(ITEMS.replace('waiting for your go-ahead', 'nothing needed from you'))).toEqual(proposals(ITEMS))
   expect(proposals('Merged.\n\n**Open item, nothing needed from you:** Do: Update the price list')).toEqual([['Update the price list', 'do']])
+  expect(proposals('**Open items (2), for your go-ahead:**\n- **Do:** Bump main\n- **File:** The gap')).toEqual([['Bump main', 'do'], ['The gap', 'file']])
+  expect(openLineOf('**Open, as before:** the door stays open')).toEqual([])
   expect(proposals('Merged.\n\n**Open items (2):**\n\n- **Do:** Bump main\n  once it is open\n- Update the docs [file]')).toEqual([['Bump main once it is open', 'do'], ['Update the docs', 'file']])
   expect(proposals('Merged.\n\n**Open:** Bump main [do]; Rename the helper (drop); The gap')).toEqual([['Bump main', 'do'], ['Rename the helper', 'drop'], ['The gap', undefined]])
   expect(openLineOf('**Open questions:**\n- Which zone?')).toEqual([])
@@ -97,4 +102,13 @@ test('the forms the prompts show are the forms the hooks read', async () => {
   expect(brief.options).toEqual(['<option>', '<option>'])
   expect(brief.recommendation).toBe('<option>')
   expect(proposals(itemsPrompt.slice(0, itemsPrompt.indexOf('Start each')))).toEqual([['<item>', 'do']])
+})
+
+test('the items prompt asks for the work first, and says who starts an item', async () => {
+  expect(itemsPrompt).toContain('before you end a turn, do the work that is yours to do')
+  expect(itemsPrompt).toContain('nothing starts one but the user')
+  expect(itemsPrompt).toContain('**Open items, waiting for your go-ahead:**')
+  expect(itemsPrompt).toContain('**Open item, waiting for your go-ahead:** Do: <item>')
+  // It no longer says the person has nothing to do: a proposal waits for them.
+  expect(itemsPrompt).not.toContain('nothing needed from you')
 })

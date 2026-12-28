@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { run, normalizeCommand } from '../store/aq.mjs'
 import { dataPaths } from '../store/paths.mjs'
 import { appendDiag } from '../store/diag.mjs'
-import { AUTH_HINT, authFailureReported, awsCredentialAction, credentialCardHint, briefPrompt, itemsPrompt, itemsText } from '../store/tools.mjs'
+import { AUTH_HINT, authFailureReported, awsCredentialAction, credentialCardHint, briefPrompt, itemsPrompt, itemsText, leftOutText } from '../store/tools.mjs'
 import { world } from '../world/active.mjs'
 import { claim, deliver, resync } from './lane.mjs'
 
@@ -150,17 +150,28 @@ export async function handle(event, input, env = process.env) {
     // A turn that ends without the block is recorded too while the thread has open items: the store
     // counts the turns an item went unnamed.
     const texts = itemsOn(s) ? openLineOf(text) : []
-    if (texts.length || (itemsOn(s) && s.items)) {
+    // A turn this hook held open (stop_hook_active) has been counted once already: its second ending
+    // is recorded only when it carries a block.
+    const held = input.stop_hook_active === true
+    let leftOut = []
+    if (texts.length || (itemsOn(s) && s.items && !held)) {
       const open = run('items', { lane: l.lane, cwd: l.cwd })
       const res = run('items-raise', { lane: l.lane, token: l.token, session: l.session, cwd: l.cwd, ...itemsOfTurn(open.ok ? open.items : [], texts) })
       if (!res.ok) note(`open items not recorded: ${res.error}`)
+      // Open items the block leaves off: the agent is asked about them before the turn ends, once
+      // (docs/scenarios.md, Open items, Grooming). Not in a turn already held open: a hook that holds
+      // every ending never lets go.
+      else if (!held && Array.isArray(res.left_out)) leftOut = res.left_out
     }
     if (paused) return null
+    const ask = leftOut.length ? leftOutText(leftOut) : ''
     const answers = deliver(l, s.pending ?? [], [], { via: 'codex-stop' })
-    if (answers.length) return { decision: 'block', reason: answersText(answers) }
+    if (answers.length) return { decision: 'block', reason: [answersText(answers), ask].filter(Boolean).join('\n\n') }
     // The open items block is not part of the question the turn ended on.
     const ending = itemsOn(s) ? withoutOpenLine(text) : text
+    // The card first: the ask's one-line reply is not what the turn ended on.
     if (ending && s.overlay?.ok && s.overlay.active && s.overlay.profile?.auto_cards === true) await turnEndCard(l, input, ending)
+    if (ask) return { decision: 'block', reason: ask }
     return null
   }
   return null
