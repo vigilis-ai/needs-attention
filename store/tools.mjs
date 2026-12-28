@@ -58,16 +58,19 @@ export const briefPrompt = WORLD =>
 // turn to turn by its words, so the agent is asked to keep them, and has a way to close one it named
 // twice (duplicate).
 export const itemsPrompt =
-  'Needs Attention open items: when you end a turn leaving work open that must not be lost (a next step not done yet, a follow-up, ' +
-  'something to file), finish with this block:\n\n' +
-  '**Open items, nothing needed from you:**\n' +
+  'Needs Attention open items: before you end a turn, do the work that is yours to do: what the user asked for, and whatever does not depend on ' +
+  'a question you are asking them. An open item is not a way to stop early: nothing starts one but the user. When work is left that waits for ' +
+  'their go-ahead and must not be lost (a next stage they have not asked for, a follow-up, something to file, work that cannot be done in this turn), ' +
+  'finish with this block:\n\n' +
+  '**Open items, waiting for your go-ahead:**\n' +
   '- **Do:** <item>\n' +
   '- **File:** <item>\n' +
   '- **Drop:** <item>\n\n' +
-  'Start each item with what you propose: Do to do it next, File to put it in a tracker, Drop if it is not worth doing. List them in that order, one per line, ' +
-  'each a task in a few words (about 60 characters). For a single item use one line: **Open item, nothing needed from you:** Do: <item>. ' +
+  'Start each item with what you propose: Do to do it once they say so, File to put it in a tracker, Drop if it is not worth doing. List them in that order, one per line, ' +
+  'each a task in a few words (about 60 characters). For a single item use one line: **Open item, waiting for your go-ahead:** Do: <item>. ' +
   'For more than seven, join related ones so none is lost. No table. The block replaces a list of next steps: do not also write the same steps above it. ' +
-  'When the session goes quiet or ends, the user gets your proposals on one card. Leave the block out ' +
+  'The user gives the go-ahead by saying so in the session, or by accepting your proposals on one card, which they get when the session goes quiet or ends. ' +
+  'Before you write the block, settle with attention_item each item you finished in this turn: one you leave off the block stays open, the user still sees it, and you are asked about it. Leave the block out ' +
   'when nothing is left open, and do not put a question for the user there: a question still ends the turn as a question. ' +
   'While an item stays open, repeat it in the same words each turn: reworded, it is taken for a new item and the old one stays open. ' +
   'With each message from the user you get this session\'s open items back: when you finish one, or file it in a tracker, call ' +
@@ -92,17 +95,36 @@ export const ITEM_TOOL_DESCRIPTION =
 // How many turns in a row may end without naming an open item before it is pointed out.
 export const ITEM_UNLISTED_TURNS = 3
 const isUnlisted = i => (i.unlisted ?? 0) >= ITEM_UNLISTED_TURNS
+// Not on the last open items block the agent wrote: said from the first turn, since a block is its own list.
+const isLeftOut = i => !!i.left_out && !isUnlisted(i)
+const isMarked = i => isUnlisted(i) || isLeftOut(i)
 // The open items given back to the agent with the person's message. One it has stopped naming at the
 // end of its turns is still open, and is marked so: nothing reconciles the list but the agent and
 // the person, so the agent is told what to do about each.
 export const itemsText = (items, lane) => items.length
   ? `Needs Attention: open items in this session (settle any you finished with attention_item; drop one only when the user says so, quoting them):\n${items.map(i =>
     `- ${i.id}: ${i.text}${i.accepted ? ` (the user agreed: ${i.proposal === 'file' ? 'file it' : 'do it next'}${lane && i.lane !== lane ? `; left by an earlier session in this folder` : ''})` : ''}` +
-    `${isUnlisted(i) ? ` (not listed at the end of your last ${i.unlisted} turns)` : ''}`).join('\n')}` +
-    (items.some(isUnlisted) ? '\nAn item you stopped listing is still open, and the user still sees it. For each one marked so: list it again, in the same words, if the work is still open; ' +
+    `${isUnlisted(i) ? ` (not listed at the end of your last ${i.unlisted} turns)` : isLeftOut(i) ? ' (left off your last open items block)' : ''}`).join('\n')}` +
+    (items.some(isMarked) ? '\nAn item you stopped listing is still open, and the user still sees it. For each one marked so: list it again, in the same words, if the work is still open; ' +
       'settle it done or filed if it is finished or tracked; or, when it is the same work as another item above under other words, settle it as duplicate with duplicate_of that item. ' +
       'Do not drop it yourself.' : '')
   : ''
+
+// Asked of the agent the moment a turn ends with an open items block that leaves open items off it
+// (items-raise, left_out): it alone knows whether the work is finished. Claude Code starts a short turn
+// with it; Codex holds the turn open once. The reply is one line, so the closing blocks the turn ended
+// with, and the card made from them, stand. With `withAnswer` the question goes in beside an answer the
+// turn is held open for (Codex): the answer is the work, so the turn ends as any other.
+export const LEFT_OUT_HEAD = 'Needs Attention: the open items block you just ended your turn with leaves off'
+export const leftOutText = (items, withAnswer = false) =>
+  `${LEFT_OUT_HEAD} ${items.length === 1 ? 'an item that is' : 'items that are'} still open, and that the user still sees:\n` +
+  `${items.map(i => `- ${i.id}: ${i.text}`).join('\n')}\n` +
+  'For each: if the work is finished, call attention_item with done (filed, with its id, if it is tracked elsewhere); ' +
+  'if it is the same work as an item you did list, under other words, call it with duplicate and duplicate_of that item; ' +
+  'if it is still open, say so, and list it again in the same words from your next block on. Do not drop one yourself. ' +
+  (withAnswer
+    ? 'Do that first, then act on the answer above, and end the turn as you would any other, with its closing blocks.'
+    : 'Then reply in one line, with no closing block and no question: the blocks you ended your turn with stand, and the user has not typed anything.')
 
 // A failed command whose output looks like an expired or missing credential.
 export const AUTH_FAILURE =

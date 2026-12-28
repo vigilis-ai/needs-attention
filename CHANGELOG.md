@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.11.1 — 2026-12-28
+
+The open items block no longer says nothing is needed from you. Its heading was "Open items, nothing
+needed from you", over items marked Do, and half an hour later the same items were a card awaiting
+you: nothing starts an item but you, so the session sat until you noticed. The heading is now "Open
+items, waiting for your go-ahead", and the agent is told that you give it by saying so in the
+session or by accepting the wrap-up card.
+
+The agent is also asked to do its own work before it lists anything: what you asked for, and
+whatever does not depend on a question it ends the turn on. An open item is for work that waits for
+you (a next stage you have not asked for, a follow-up, something to file), not a way to stop early.
+
+The heading before this one is still read, for sessions already running, and so are any short words
+after "Open items," (`docs/scenarios.md`, What goes on the list).
+
+An item the agent finished, but never marked done, no longer reaches you as open. When a turn ends
+with an open items block that leaves an open item off it, the agent is asked about that item at once:
+finished, the same work under other words, or still open. Before, it was pointed out only after three
+more turns, and only with a message you typed, so a session that went quiet first put finished work
+on its wrap-up card, where accepting agreed to do it again. Claude Code starts a short turn with the
+question; Codex holds the turn open once. The blocks the turn ended with stand, and a decision it
+ended on keeps its card. Each item is asked about once; after that the list the agent gets back with
+your messages marks it until it is listed again or settled. Nothing closes by being left off. The
+agent is also asked to settle what it finished before it writes the block.
+
+Accepting a wrap-up card starts the work in a session that is still running. The answer now names
+each item it has the go-ahead for, and says to start in that turn. Before, it told the agent that the
+agreed items would come back with your next message, so the turn the answer started did nothing and
+the work waited until you typed. An answer that agrees to nothing says there is nothing to start,
+also when the card lists an item you agreed to on an earlier one.
+
+The store gains two columns for this (`items.left_out` and `items.agreed_on`, schema 7). Sessions
+still on an older version share the store as before and ignore them.
 ## 1.11.0 — 2026-12-25
 
 Claude Code can request a push review from Needs Attention. The card shows the repository,

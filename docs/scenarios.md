@@ -49,7 +49,7 @@ When a rule cannot tell, the card stays open: an extra card costs a dismissal, a
 
 ## Closing blocks
 
-A turn that leaves something open ends with one of two blocks. They share a shape, so the heading alone says whether the person is needed:
+A turn that leaves something open ends with one of two blocks. They share a shape, and the heading alone says what the session waits for: an answer it cannot go on without, or a go-ahead for work it will not start by itself:
 
 ```markdown
 **Decision needed:** Send a daily summary of low stock?
@@ -61,7 +61,7 @@ A turn that leaves something open ends with one of two blocks. They share a shap
 ```
 
 ```markdown
-**Open items, nothing needed from you:**
+**Open items, waiting for your go-ahead:**
 - **Do:** Update the price list
 - **File:** The paper size bug
 ```
@@ -69,7 +69,8 @@ A turn that leaves something open ends with one of two blocks. They share a shap
 - **The recommended option is first**, so `1` picks it. `(1)`, `option 2` and `as recommended` are answers too; `1?` is a question back.
 - **The shape follows the length.** One open item is a single line. Two to seven are a list, in the order Do, File, Drop. More than seven are joined, so none is lost.
 - **Never a table.** A narrow terminal breaks one; a list item only wraps.
-- The one-line forms before these (`**Decision:** … · **Options:** …`, `**Open:** a [do]; b`) are still read, for sessions already running.
+- **The heading does not say nothing is needed.** Before 1.11.1 it read "Open items, nothing needed from you", over items marked Do, and half an hour later the same items were a card awaiting the person. Each item is a proposal, and nothing starts one but the person (Open items, What goes on the list).
+- The one-line forms before these (`**Decision:** … · **Options:** …`, `**Open:** a [do]; b`) and the heading before 1.11.1 are still read, for sessions already running. Any short words after "Open items," are read, so a heading that drifts still counts.
 
 The prompts are in `store/tools.mjs`, the parser in `hooks/detect.ts`, the tests in `tests/closing.test.ts`.
 
@@ -81,13 +82,47 @@ Items outnumber decisions, so a card each would bury the decisions. They would g
 
 **Getting on the list.** The agent ends a turn with its open items in a fixed form; the hooks read it, as they read the decision block (Closing blocks, below).
 
+**What goes on the list.** Work that waits for the person's go-ahead, not work the agent could have done. Before it ends a turn the agent does what is its to do: what was asked for, and whatever does not depend on a question it is asking. What is left is a proposal: Do (once they say so), File, or Drop. Nothing starts an item but the person, by saying so in the session or by accepting the wrap-up card, and the heading says so.
+
+| | The turn ends with | Before 1.11.1 | Now |
+|---|---|---|---|
+| I1 | A step inside what was asked, that the agent could do now | Listed as Do; the agent stops; nothing happens | The agent does it; it is not listed |
+| I2 | A next stage the person has not asked for | Listed under "nothing needed from you"; it waits for them all the same | Listed under "waiting for your go-ahead" |
+| I3 | A decision, and steps that do not depend on it | The agent stops for the decision; the steps wait with it | The agent does those steps, then ends on the decision |
+| I4 | A decision, and steps that follow from it | Listed as Do beside the decision | The same: the answer is the go-ahead for them |
+| I5 | Something to file, or not worth doing | Listed as File or Drop | The same, and the heading is now true of it |
+| I6 | Work that cannot be done in this turn (data not there yet, a wait) | Listed as Do | The same |
+| I7 | The person says "go ahead" in the session | The items come back with the message; the agent does them | The same, and the prompt names it as one of the two ways |
+| I8 | The person is away: the session goes quiet or ends | The wrap-up card; accepting starts a turn, or hands the items to the next session in the folder | The same |
+| I9 | A session started before the update, or a heading that drifts | The old heading is read | Both headings are read |
+
+Not chosen: items that start by themselves after the quiet half hour unless the person says no. It would make the old heading true, at the price of turns nobody asked for in every idle session, also one stopped on a decision still unanswered.
+
 **Getting off it.** Every item ends in a named state: done, answered, filed (with its id), moved to another session, dropped by the person, or a duplicate of another item that stays open. Silence and session end never close one, and neither does the agent no longer naming it: the list the store keeps is the record, not the last closing block.
 
 **Grooming.** Nobody should have to remember to look:
 
 1. **The agent, each turn.** It gets the list back with the person's message, and marks what that message or its own work settled. The agent may mark an item done or filed. Only the person drops one. When they say so in chat, the agent passes it on with their exact words (`attention_item`, `dropped` with `quote`). The store checks that they typed those words in that session since the item was raised, and records the drop as the person's, given in chat. To check, it keeps what is typed while the session has open items, on this machine only, for at most a day. In Codex this needs the hooks trusted.
 
-   An item is known from turn to turn by its words. The agent is asked to repeat an open item as written; reworded far enough, it is taken for a new one and the old one stays open with nobody naming it. Two things keep that from lasting. The store counts the turns that end without naming an open item, also turns with no block at all, and from the third the list given back marks it ("not listed at the end of your last 3 turns") and says what to do: list it again, mark it done or filed, or close it as a duplicate. And the agent may close an item as a `duplicate` of another open item of its session (`duplicate_of`), which stays open and takes what the person agreed to for the one that closes. It cannot close one against an item that is already settled, so no work leaves the list this way. The count closes nothing.
+   An item is known from turn to turn by its words. The agent is asked to repeat an open item as written; reworded far enough, it is taken for a new one and the old one stays open with nobody naming it. The same happens when the agent finishes an item and writes its next block without it, never having marked it done: the person's count and their wrap-up card then carry work that is finished. Three things keep either from lasting. A block is the agent's own list of what is open, so an open item it leaves off is asked about at once (below). The store counts the turns that end without naming an open item, also turns with no block at all, and from the third the list given back marks it ("not listed at the end of your last 3 turns") and says what to do: list it again, mark it done or filed, or close it as a duplicate. And the agent may close an item as a `duplicate` of another open item of its session (`duplicate_of`), which stays open and takes what the person agreed to for the one that closes. It cannot close one against an item that is already settled, so no work leaves the list this way. The count closes nothing.
+
+   **An item left off a block.** When a turn ends with a block and an open item of the session is not on it, the store hands that item to the host, once (`items-raise`, `left_out`), and the host asks the agent which it is: finished (done, or filed), the same work under other words (duplicate), or still open. Only the agent knows, and asking then, before the person looks, is what keeps the count and the card right. Claude Code starts a short turn with the question; Codex holds the turn open once. The reply is one line with no closing block, so the blocks the turn ended with stand, and that reply is not counted as a turn that went by without naming the items. Until the agent lists the item again or settles it, the list given back with each message marks it ("left off your last open items block"). Being left off closes nothing.
+
+   | | The turn ends | Before 1.11.1 | Now |
+   |---|---|---|---|
+   | L1 | The agent finished an item and marked it done | It closes | The same |
+   | L2 | It finished an item and wrote a block without it | Open; pointed out after three more turns, and only with a typed message. A session gone quiet first put it on the wrap-up card, where accepting agreed to do it again | Asked at once; marked done, it leaves the count and never reaches the card |
+   | L3 | It reworded an item in its block | Two items; the old one pointed out after three turns | Asked at once; closed as a duplicate |
+   | L4 | It left an item off that is still open | Pointed out after three turns | Asked once; marked in the list given back until it is listed again |
+   | L5 | No block at all (a short answer) | Counted | The same, and nothing asked: no block is not a list |
+   | L6 | On a decision, with a block that leaves an item off | As L2 | The decision's card is made first and stays open; the question follows it |
+   | L7 | The question cannot be put (the lane is paused, the host drops it) | | Not put again; the item is marked with the next typed message |
+   | L8 | The agent does not act on the question | | The item stays open and marked; after three turns the count says so as well |
+   | L9 | An answer to a card arrives as a Codex turn ends | The answer holds the turn open | The question goes in with the answer, and does not ask for a one-line reply: the answer is the work |
+   | L11 | A message the person had queued runs before the question's turn | | That turn is counted as any other; the question's turn is the one that ends once the question is in the conversation |
+   | L10 | Another session's items, or agreed ones taken over from an ended session | Not counted against this session's blocks | The same: only the session's own items are asked about |
+
+   What it costs: one short turn the person did not ask for, when a block leaves something off, and a line under the closing block in the terminal. Not chosen: closing an item the agent stops naming (silence would then lose work), and marking such items on the wrap-up card for the person to sort out (the person cannot know either).
 2. **The person, when a session wraps up or goes quiet.** One card for the whole list, never one per item: "4 open items left in web", with the agent's proposal for each (do now, file, drop). One press accepts them all. The agent starts each item with its proposal (Do, File, Drop), so the card needs no extra turn. The card comes when the session ends, or when its items have gone 30 minutes without anything typed and it is not mid-turn. Any running session checks, so a Codex session, or one that crashed, is covered too.
 3. **A digest across sessions.** Items whose session is gone come back as one card per folder, oldest first. Until then the pane and the status line show only a count.
 
@@ -103,7 +138,7 @@ Items outnumber decisions, so a card each would bury the decisions. They would g
 | The agent closes the card's last item as a duplicate of one not on it | The card closes; the item kept comes on a card of its own after the quiet half hour |
 | The conversation is copied while the card waits | The card goes to the copy with its items (S14) |
 
-**Answering the card.** "Accept the proposals" drops the items proposed for dropping, and marks the rest agreed. "Keep them all open" changes nothing. A reply settles items one by one: `drop it-1a2b3c, done it-4d5e6f, file it-7a8b9c`. A live session gets the answer and does the agreed items; agreed items of a session that has ended go to the next session in that folder. Items a reply passes over stay on the list and come back on a card after another quiet half hour. An item already on a card otherwise goes on a new one only once a later turn has touched it, or, when the person kept it open and nothing has touched it since, after a week.
+**Answering the card.** "Accept the proposals" drops the items proposed for dropping, and marks the rest agreed. "Keep them all open" changes nothing. A reply settles items one by one: `drop it-1a2b3c, done it-4d5e6f, file it-7a8b9c`. A live session gets the answer and does the agreed items: the answer names each one it has the go-ahead for (do it, or file it) and says to start in that turn, and names what stays open without one. Before 1.11.1 the answer said the agreed items would come back with the person's next message, since the session's list is given back only with a message they type; the turn the answer started had nothing to go on, and the work waited for them to type. The list is read when the answer is delivered, so an item settled meanwhile is not on it. Only what this answer agreed to is a go-ahead (`items.agreed_on`): an item agreed to on an earlier card and listed again is named apart, so keeping a card open starts nothing. An answer that agrees to nothing ("Keep them all open", or drops alone) says there is nothing to start. Agreed items of a session that has ended go to the next session in that folder. Items a reply passes over stay on the list and come back on a card after another quiet half hour. An item already on a card otherwise goes on a new one only once a later turn has touched it, or, when the person kept it open and nothing has touched it since, after a week.
 
 An item that blocks work, or carries a date or a risk to customers, becomes a decision card straight away.
 

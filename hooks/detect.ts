@@ -92,7 +92,7 @@ export function offerOf(text: string): string | null {
 
 // The closing block a turn can end with: a bold heading, a short list under it, and for a decision a
 // footer. The prompts (store/tools.mjs) ask for these forms; the one-line forms before 1.7 are still read.
-//   **Decision needed:** <question>        **Open items, nothing needed from you:**
+//   **Decision needed:** <question>        **Open items, waiting for your go-ahead:**
 //   1. (Recommended) <option>              - **Do:** <item>
 //   2. <option>                            - **File:** <item>
 //   *prod, reversible · late · ops*
@@ -122,8 +122,10 @@ function blockOf(lines: string[], head: RegExp, wraps?: (l: string) => boolean):
   return { start, end, inline, items }
 }
 
-// The open items a turn ends with (profile open_items).
-const OPEN_LINE = /^\s*(?:[-*]\s+)?\*\*Open(?: items?)?(?: \(\d+\))?(?:, nothing needed from you)?(?::\*\*|\*\*:)\s*/i
+// The open items a turn ends with (profile open_items). After "Open items" the heading says what the
+// items wait for (", waiting for your go-ahead"; before 1.11.1 ", nothing needed from you"): any short
+// words there are read, so a heading that drifts, or one from a session on another version, still counts.
+const OPEN_LINE = /^\s*(?:[-*]\s+)?\*\*Open(?: \(\d+\)| items?(?: \(\d+\))?(?:,[^*:\n]{1,60})?)?(?::\*\*|\*\*:)\s*/i
 // Items written on the heading's own line end there: a list after a blank line is something else.
 function openBlockOf(lines: string[]): Block | null {
   const b = blockOf(lines, OPEN_LINE)
