@@ -113,15 +113,18 @@ export const itemsText = (items, lane) => items.length
 // Asked of the agent the moment a turn ends with an open items block that leaves open items off it
 // (items-raise, left_out): it alone knows whether the work is finished. Claude Code starts a short turn
 // with it; Codex holds the turn open once. The reply is one line, so the closing blocks the turn ended
-// with, and the card made from them, stand.
+// with, and the card made from them, stand. With `withAnswer` the question goes in beside an answer the
+// turn is held open for (Codex): the answer is the work, so the turn ends as any other.
 export const LEFT_OUT_HEAD = 'Needs Attention: the open items block you just ended your turn with leaves off'
-export const leftOutText = items =>
+export const leftOutText = (items, withAnswer = false) =>
   `${LEFT_OUT_HEAD} ${items.length === 1 ? 'an item that is' : 'items that are'} still open, and that the user still sees:\n` +
   `${items.map(i => `- ${i.id}: ${i.text}`).join('\n')}\n` +
   'For each: if the work is finished, call attention_item with done (filed, with its id, if it is tracked elsewhere); ' +
   'if it is the same work as an item you did list, under other words, call it with duplicate and duplicate_of that item; ' +
   'if it is still open, say so, and list it again in the same words from your next block on. Do not drop one yourself. ' +
-  'Then reply in one line, with no closing block and no question: the blocks you ended your turn with stand, and the user has not typed anything.'
+  (withAnswer
+    ? 'Do that first, then act on the answer above, and end the turn as you would any other, with its closing blocks.'
+    : 'Then reply in one line, with no closing block and no question: the blocks you ended your turn with stand, and the user has not typed anything.')
 
 // A failed command whose output looks like an expired or missing credential.
 export const AUTH_FAILURE =

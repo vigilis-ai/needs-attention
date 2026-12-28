@@ -196,6 +196,9 @@ export function open(path = dataPaths().db, { readOnly = false } = {}) {
     // block is the agent's own list of what is open, so the item is finished, reworded or forgotten,
     // and the agent is asked which at once (items-raise), not after turns of silence.
     add('items', 'left_out', 'INTEGER DEFAULT 0')
+    // agreed_on: the wrap-up card whose answer agreed to the item. `accepted` outlives that card, and
+    // a later card can list the item again, so the answer to each card says only what it agreed to.
+    add('items', 'agreed_on')
     if (Number(db.prepare('PRAGMA user_version').get().user_version) < SCHEMA_VERSION) db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
   })
   return db
@@ -330,11 +333,15 @@ export function marker(id, rev, redelivered = 0, recheck = 0) {
 // turn an answer starts is the mod's, and the session's list comes back only with a message the
 // person types: without this, a session whose proposals were accepted was told to wait for one.
 // Read when the answer is delivered, so an item settled since is not on it.
+// Only what this answer agreed to is a go-ahead: an item agreed to on an earlier card and listed
+// again is named apart, so keeping a card open never starts work.
 function wrapupAnswer(db, r) {
   const mine = db ? wrapupItems(db, r.id).filter(i => i.lane === r.lane && i.state === 'open') : []
-  const agreed = mine.filter(i => i.accepted), rest = mine.filter(i => !i.accepted)
-  const still = rest.length ? ` Still open, with no go-ahead: ${rest.map(i => i.id).join(', ')}.` : ''
-  if (!agreed.length) return `Items they dropped are closed. They gave no go-ahead for the others.${still} Nothing to start now. This card closes by itself.`
+  const agreed = mine.filter(i => i.accepted && i.agreed_on === r.id)
+  const earlier = mine.filter(i => i.accepted && i.agreed_on !== r.id), rest = mine.filter(i => !i.accepted)
+  const ids = list => list.map(i => i.id).join(', ')
+  const still = (rest.length ? ` Still open, with no go-ahead: ${ids(rest)}.` : '') + (earlier.length ? ` Agreed to earlier, and still open: ${ids(earlier)}.` : '')
+  if (!agreed.length) return `Items they dropped are closed. They gave no go-ahead with this answer.${still} Nothing new to start. This card closes by itself.`
   return `Items they dropped are closed. They gave the go-ahead for ${agreed.length === 1 ? 'this one' : 'these'}: start now, in this turn, ` +
     `and settle each with attention_item once it is done or filed.\n${agreed.map(i => `- ${i.id}: ${i.text} (${i.proposal === 'file' ? 'file it' : 'do it'})`).join('\n')}\n` +
     `${still ? `${still.trim()} ` : ''}This card closes by itself.`
@@ -688,7 +695,7 @@ function settleWrapup(db, r, text, via, shown = []) {
     db.prepare("UPDATE items SET state = ?, settled_at = ?, settled_by = 'person', settled_where = ? WHERE id = ?").run(state, t, where, i.id)
     event(db, r.id, i.lane, 'item_settled', { item: i.id, state, by: 'person', where })
   }
-  const agree = (i, proposal) => db.prepare('UPDATE items SET accepted = 1, proposal = COALESCE(?, proposal) WHERE id = ?').run(proposal ?? null, i.id)
+  const agree = (i, proposal) => db.prepare('UPDATE items SET accepted = 1, agreed_on = ?, proposal = COALESCE(?, proposal) WHERE id = ?').run(r.id, proposal ?? null, i.id)
   const accept = i => { const p = proposed.get(i.id); if (p === 'drop') settle(i, 'dropped'); else if (p) agree(i, p) } // no proposal: nothing to accept
   if (text) {
     // What the reply says of each item it names. "all but it-1", "don't drop it-1" and

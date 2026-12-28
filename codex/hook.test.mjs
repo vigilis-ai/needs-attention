@@ -309,6 +309,22 @@ test('Codex holds a turn open once when its block leaves an open item off it; th
   assert.match(ctx(hook('prompt', { prompt: 'what is left?' })), /Build the map view \(left off your last open items block\)/)
 })
 
+test('an answer that arrives as a Codex turn ends takes the question about a left-off item with it, without asking for a one-line reply', async () => {
+  profile({ auto_cards: true, open_items: true })
+  hook('prompt', { prompt: 'go on' })
+  hook('stop', { last_assistant_message: 'Planned.\n\n**Open:** Build the map view; Check the camera lens', stop_hook_active: false, turn_id: 'turn-1' })
+  hook('prompt', { prompt: 'go on' })
+  const pub = await server()('attention_publish', DECISION)
+  answer(pub.id)
+  const out = hook('stop', { last_assistant_message: 'Built.\n\n**Open:** Check the camera lens', stop_hook_active: false, turn_id: 'turn-2' })
+  assert.equal(out?.decision, 'block')
+  assert.match(out.reason, new RegExp(`\\[needs-attention ${pub.id} `), 'the answer')
+  assert.match(out.reason, /leaves off an item that is still open/)
+  assert.match(out.reason, /- it-[0-9a-f]{6}: Build the map view/)
+  assert.match(out.reason, /then act on the answer above/)
+  assert.doesNotMatch(out.reason, /reply in one line|has not typed anything/)
+})
+
 test('Codex counts the turns that end without naming an open item, and the agent closes one that repeats another', async () => {
   profile({ auto_cards: true, open_items: true })
   const stop = (text, turn) => hook('stop', { last_assistant_message: text, stop_hook_active: false, turn_id: turn })

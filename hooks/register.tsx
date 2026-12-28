@@ -223,12 +223,25 @@ async function recordItems($: any, text: string, asked = false): Promise<{ id: s
 // their wrap-up card can still be put right (docs/scenarios.md, Open items, Grooming). Once per item:
 // the store hands each one over a single time. A pause keeps the mod out of the conversation, and an
 // ask the host drops is not repeated: the item is marked in the list given back with the next message.
-let askedLeftOut = false
+// askedLeftOut holds the question while its turn has not ended.
+let askedLeftOut = ''
 function askLeftOut($: any, left: { id: string; text: string }[]) {
   if (!left.length || paused) return
-  askedLeftOut = true
-  const failed = () => { askedLeftOut = false }
-  void Promise.resolve().then(() => $.prompt.submit({ text: leftOutText(left) })).then((r: any) => { if (r && 'drop' in r && r.drop) failed() }, failed)
+  const text = leftOutText(left)
+  askedLeftOut = text
+  const failed = () => { if (askedLeftOut === text) askedLeftOut = '' }
+  void Promise.resolve().then(() => $.prompt.submit({ text })).then((r: any) => { if (r && 'drop' in r && r.drop) failed() }, failed)
+}
+// Whether the turn that just ended is the question's own. A message the person had queued, or an
+// answer delivered meanwhile, can finish first: the question's turn is the one that ends once the
+// question is in the conversation.
+async function wasLeftOutAsk($: any): Promise<boolean> {
+  const text = askedLeftOut
+  if (!text) return false
+  const msgs = await $.session.messages().catch(() => [])
+  if (!Array.isArray(msgs) || !msgs.some((m: any) => typeof m?.text === 'string' && m.text.includes(text))) return false
+  if (askedLeftOut === text) askedLeftOut = ''
+  return true
 }
 
 // Publish an end-of-turn card and keep the reply it came from in the local store, so the person
@@ -1840,8 +1853,7 @@ export const register: Register = on => {
       }
       if (e.reason === 'answer' && !publishedThisTurn && isOwner && lane && typeof e.answer === 'string')
         await postTurnEndCard($, e.answer).catch(() => {})
-      const asked = askedLeftOut
-      askedLeftOut = false
+      const asked = await wasLeftOutAsk($)
       if (e.reason === 'answer' && itemsOn && isOwner && lane && typeof e.answer === 'string')
         askLeftOut($, await recordItems($, e.answer, asked).catch(() => []))
     }

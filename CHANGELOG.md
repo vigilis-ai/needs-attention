@@ -28,10 +28,11 @@ agent is also asked to settle what it finished before it writes the block.
 Accepting a wrap-up card starts the work in a session that is still running. The answer now names
 each item it has the go-ahead for, and says to start in that turn. Before, it told the agent that the
 agreed items would come back with your next message, so the turn the answer started did nothing and
-the work waited until you typed. An answer that agrees to nothing says there is nothing to start.
+the work waited until you typed. An answer that agrees to nothing says there is nothing to start,
+also when the card lists an item you agreed to on an earlier one.
 
-The store gains a column for this (`items.left_out`, schema 7). Sessions still on an older version
-share the store as before and ignore it.
+The store gains two columns for this (`items.left_out` and `items.agreed_on`, schema 7). Sessions
+still on an older version share the store as before and ignore them.
 ## 1.11.0 — 2026-12-25
 
 Claude Code can request a push review from Needs Attention. The card shows the repository,

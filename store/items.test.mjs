@@ -120,10 +120,33 @@ test('a wrap-up card kept open, or answered with drops alone, starts nothing', (
   const { id } = aq('wrapup', { lane: 'web', token: 't-web' }) // not ended: the session keeps its lane and takes the answer
   aq('respond', { id, rev: card(id).rev, response: 'reply', text: 'Keep them all open' })
   const said = aq('pending', { lane: 'web' }).deliveries.find(x => x.id === id).message
-  assert.match(said, /They gave no go-ahead for the others\. Still open, with no go-ahead: /)
+  assert.match(said, /They gave no go-ahead with this answer\. Still open, with no go-ahead: /)
   assert.ok(said.includes(a) && said.includes(b))
-  assert.match(said, /Nothing to start now/)
+  assert.match(said, /Nothing new to start/)
   assert.doesNotMatch(said, /start now, in this turn/)
+})
+
+test('an item agreed to on an earlier card and listed again is no go-ahead from the later card', () => {
+  itemsOn()
+  live('web')
+  const [a, b] = aq('items-raise', { lane: 'web', token: 't-web', session: 's-web', cwd: '/w',
+    raise: [{ text: 'Homepage map cards', proposal: 'do' }, { text: 'Phone filter sheet', proposal: 'do' }] }).raised
+  const first = aq('wrapup', { lane: 'web', token: 't-web' }).id
+  aq('respond', { id: first, rev: card(first).rev, response: 'reply', text: `do ${a}, keep ${b}` })
+  const take = id => { const d = aq('pending', { lane: 'web' }).deliveries.find(x => x.id === id); aq('delivered', { id, lane: 'web', rev: d.rev, session: 's-web', token: 't-web' }); return d.message }
+  assert.ok(take(first).includes(`- ${a}: Homepage map cards (do it)`))
+  assert.equal(item(a).agreed_on, first)
+  // The session goes on, the person types, and both items are still open when it goes quiet again.
+  aq('items-carried', { lane: 'web', token: 't-web', typed: 'what is left?' })
+  const second = aq('wrapup', { lane: 'web', token: 't-web' }).id
+  assert.ok(second && second !== first)
+  assert.match(card(second).ask, new RegExp(`${a}: Homepage map cards`), 'the agreed item is listed again')
+  aq('respond', { id: second, rev: card(second).rev, response: 'reply', text: 'Keep them all open' })
+  const kept = take(second)
+  assert.doesNotMatch(kept, /start now, in this turn/, 'keeping a card open starts nothing')
+  assert.ok(kept.includes(`Still open, with no go-ahead: ${b}.`))
+  assert.ok(kept.includes(`Agreed to earlier, and still open: ${a}.`))
+  assert.equal(item(a).accepted, 1, 'the earlier agreement stands')
 })
 
 test('a reply settles items one by one; agreed items of an ended session go to the next session in that folder', async () => {

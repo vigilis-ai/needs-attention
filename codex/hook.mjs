@@ -164,9 +164,10 @@ export async function handle(event, input, env = process.env) {
       else if (!held && Array.isArray(res.left_out)) leftOut = res.left_out
     }
     if (paused) return null
-    const ask = leftOut.length ? leftOutText(leftOut) : ''
     const answers = deliver(l, s.pending ?? [], [], { via: 'codex-stop' })
-    if (answers.length) return { decision: 'block', reason: [answersText(answers), ask].filter(Boolean).join('\n\n') }
+    // Beside an answer the question does not ask for a one-line reply: the answer is the work.
+    if (answers.length) return { decision: 'block', reason: [answersText(answers), leftOut.length ? leftOutText(leftOut, true) : ''].filter(Boolean).join('\n\n') }
+    const ask = leftOut.length ? leftOutText(leftOut) : ''
     // The open items block is not part of the question the turn ended on.
     const ending = itemsOn(s) ? withoutOpenLine(text) : text
     // The card first: the ask's one-line reply is not what the turn ended on.

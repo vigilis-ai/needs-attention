@@ -6,14 +6,15 @@ function world(on: any, openItems: boolean) {
   const clock = mock.clock(on)
   mock.env(on, { AQ_LANE: 'web' })
   const items: any[] = [], calls: { cmd: string; args: any }[] = [], tools: string[] = []
-  const w = { clock, items, calls, tools, told: '', prompts: [] as string[], drop: false }
+  // prompts: what was submitted. conversation: what the session holds; with `queued` the mod's prompt waits behind a turn.
+  const w = { clock, items, calls, tools, told: '', prompts: [] as string[], conversation: [] as string[], drop: false, queued: false }
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess' }))
-  on('session.messages', () => ({ value: [] }))
+  on('session.messages', () => ({ value: w.conversation.map(text => ({ role: 'user', text, toolUses: [] })) }))
   on('tool.register', (_: any, e: any) => { tools.push(e.name); return { value: undefined } })
   on('command.register', () => ({ value: undefined }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('prompt.submit', (_: any, e: any) => { w.told = (e.context ?? []).join('\n'); w.prompts.push(e.text); return w.drop ? { drop: 'busy' } : { text: e.text } })
+  on('prompt.submit', (_: any, e: any) => { w.told = (e.context ?? []).join('\n'); w.prompts.push(e.text); if (!w.drop && !w.queued) w.conversation.push(e.text); return w.drop ? { drop: 'busy' } : { text: e.text } })
   on('turn.complete', () => ({ text: '' }))
   on('session.end', () => ({ sessionId: 'sess' }))
   on('process.run', (_: any, e: any) => {
@@ -162,4 +163,25 @@ test('an ask the host drops is not taken for asked: the next turn is counted', a
   const before = raises()
   await endTurn($, 'It is the second file.')
   expect(raises()).toBe(before + 1)
+})
+
+test('a turn the person had queued ends before the question\'s own: it is counted, and the question\'s reply is not', async ($, on) => {
+  const w = world(on, true)
+  await start($, w)
+  await w.clock.advance(12000)
+  const raises = () => w.calls.filter(c => c.cmd === 'items-raise').length
+  await endTurn($, 'Planned.\n\n**Open:** Build the map view; Check the camera lens')
+  w.queued = true
+  await endTurn($, 'Built.\n\n**Open:** Check the camera lens')
+  await tick()
+  expect(w.prompts.length).toBe(1)
+  const before = raises()
+  // The person's queued message runs first: the question is not in the conversation yet.
+  await endTurn($, 'It is the second file.')
+  expect(raises()).toBe(before + 1)
+  w.conversation.push(w.prompts[0]!)
+  await endTurn($, 'Settled it-0 as done.')
+  expect(raises()).toBe(before + 1)
+  await endTurn($, 'Yes.')
+  expect(raises()).toBe(before + 2)
 })
