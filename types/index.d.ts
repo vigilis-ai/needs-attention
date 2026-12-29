@@ -35,7 +35,7 @@ export type NkLane = {
 }
 export type NkRequest = {
   id: string
-  kind: 'action' | 'decision' | 'approval' | 'checkin'
+  kind: 'action' | 'decision' | 'approval' | 'checkin' | 'refusal'
   title: string
   ask: string
   blocked: string | null
@@ -45,7 +45,7 @@ export type NkRequest = {
   self_check?: string | null
   domain?: string | null
   ask_type?: 'go-ahead' | 'choice' | 'hands-on' | 'check-in' | null
-  source?: 'agent' | 'turn-end' | 'wrap-up' | null
+  source?: 'agent' | 'turn-end' | 'wrap-up' | 'refusal' | null
   scope: string | null
   options: string[] | null
   origin_lane: string
@@ -61,7 +61,11 @@ export type NkRequest = {
   updated_at: string
   lanes: NkLane[]
   attrs?: { stage?: string; impact?: string; reversible?: boolean; work_type?: string; recommendation?: string; confidence?: string } | null
-  brief?: { situation?: string } | null
+  brief?: {
+    situation?: string
+    /** A call Auto mode refused after a card reply (hooks/refusal.ts). */
+    refusal?: { reply_to: string; action: string; effect: string | null; says: string | null; copy: 'approval' | 'review'; text: string; subagent?: boolean; question?: string }
+  } | null
   marker?: string | null
   /** 1 when raised while its session was paused: never sent to the broker or the ledger. */
   local?: number | null
@@ -95,6 +99,8 @@ declare module 'claude-code' {
       replyTo: string | null
       paneCursor: string | null
       flash: string | null
+      /** Why the queue could not be read at the last try; null once it can. */
+      queueFault: string | null
       ownerToken: string | null
       processStarted: number | null
       laneIdentity: string | null

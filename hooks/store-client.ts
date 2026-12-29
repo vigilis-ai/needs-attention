@@ -24,6 +24,22 @@ export async function storeEnv($: any) {
   return env
 }
 
+// Why the store process died before it could answer. A Node without node:sqlite stops at the import, so
+// nothing was read or written; after any other crash that is not known.
+export const OLD_NODE = 'Needs Attention needs Node 22.13 or later'
+function crashed(stderr: string) {
+  if (/No such built-in module: node:sqlite/.test(stderr)) {
+    const found = /^Node\.js (v\S+)/m.exec(stderr)?.[1]
+    return {
+      ok: false,
+      error: `${OLD_NODE}${found ? `; this session has ${found}` : ''}. Its queue cannot be read, so no card can be shown or answered here.`,
+      next: 'Nothing was recorded. Tell the user directly in your reply what you needed from them, and that this session has to be restarted from a terminal with a newer Node (node --version shows which).',
+    }
+  }
+  const why = /^(?:\w*Error\b.*)$/m.exec(stderr)?.[0]
+  return why ? { thrown: why } : null
+}
+
 export async function aq($: any, cmd: string, args: Record<string, unknown>) {
   const store = `${$.plugin.root}/store/aq.mjs`
   // Buffered diag lines ride along as a fourth argument; dropped from the buffer only once the store says it wrote them.
@@ -34,6 +50,11 @@ export async function aq($: any, cmd: string, args: Record<string, unknown>) {
     const argv = ['node', '--no-warnings', store, cmd, JSON.stringify(args), ...(lines.length ? [JSON.stringify(lines)] : [])]
     const r = await trace.timed<any>(`store: ${cmd}`, () => $.process.run(argv, { timeoutMs: 20000, env }))
     if (r.exitCode !== 0) { trace.count(`store: ${cmd} exited ${r.exitCode}`); diag.note('store-error', `${cmd} exited ${r.exitCode}`, { stderr: String(r.stderr ?? '').slice(0, 300) }) }
+    if (r.exitCode !== 0 && !r.stdout) {
+      const why = crashed(String(r.stderr ?? ''))
+      if (why && 'thrown' in why) throw why.thrown
+      if (why) { if (lines.length) diag.putBack(lines); return why }
+    }
     const out = JSON.parse(r.stdout)
     if (lines.length && !out?.diag_written) diag.putBack(lines)
     return out

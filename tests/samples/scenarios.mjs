@@ -137,4 +137,13 @@ export default [
     ['copy'],
     ['you', 'yes'],
   ], open: [], not: { claude: 'tests/carry.test.ts plays the copy', codex: 'Codex does not copy a thread; store/turn-end.test.mjs covers the store' } },
+  { id: 'S15', name: 'Auto mode refuses what a card reply asked for', steps: [
+    ['agent', 'The fix is committed.\n\nShould I push it to main?'],
+    ['pane', 'Should I push it to main?', 'Yes, push it'],
+    ['agent', 'Auto mode blocked the push.\n\nDo you approve the push to main?'],
+  ], open: [], not: { claude: 'tests/refusal-loop.test.ts plays the refusal', codex: 'Codex has no Auto mode; store/refusal.test.mjs covers the store' } },
+  { id: 'S16', name: 'a yes in the session that asked counts as the person', steps: [
+    ['agent', 'The recipe index is committed.\n\nShould I push it to main?'],
+    ['pane', 'Should I push it to main?', 'Yes, push it'],
+  ], open: [], not: { claude: 'the test double has no pane; tests/answer-here.test.ts plays the press', codex: 'Codex has no Auto mode; store/answer-here.test.mjs covers the store' } },
 ]

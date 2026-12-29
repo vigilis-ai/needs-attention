@@ -6,7 +6,7 @@ It runs only on your machine: the queue is a local SQLite file, and nothing is s
 
 ## Try it
 
-Needs Claude Code in a terminal and Node on the PATH.
+Needs Claude Code in a terminal and Node 22.13 or later on the PATH.
 
 ```bash
 git clone https://github.com/vigilis-ai/needs-attention
@@ -41,6 +41,10 @@ Codex sessions can post to the same queue. Install this repository as a Codex pl
 Native Claude Code permissions still apply. General approval cards in the shared queue are disabled.
 
 For a push that needs your go-ahead, open **Needs Attention** in the terminal that asked. The push card shows the repository, remote address, branch, and exact commit. Press **Push this commit** to submit the scoped instruction through Claude Code's own consent API. The approval applies to a single foreground, non-force push and expires after ten minutes. If the commit, destination or session changes, ask for a fresh review. The same terminal reports the result. Shared panes and brokers continue to carry ordinary queue replies.
+
+An ordinary card works too. Press **Go ahead** or an option, or send a **Reply**, in the terminal of the session that asked, and your answer starts a turn that Claude Code counts as yours, so Auto mode can take it as your approval of what the card asked. If the session is mid-turn, an answer that may approve an action waits for that turn to end; any other reaches the running turn. An answer from another session's pane, a broker or a phone arrives as a message from the plugin, which Auto mode may not accept for a push; the card says so. Your explicit permission rules still apply either way.
+
+When Auto mode still refuses an action after you answered a card, a notice names the action. Approve it by typing in that session: the notice has text you can copy, and closes when you type.
 
 ## What you get
 

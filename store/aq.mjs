@@ -13,6 +13,7 @@
 // - Approval publishing, responses, delivery and claims are disabled until participant binding is fixed.
 // - A failed check is retried after a backoff (the lane is prompted again) before the
 //   card reopens for the human, since a fix may still be settling (aq-voc.16).
+import { SECRET_PATTERNS } from './secrets.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -37,6 +38,10 @@ const ASK_TYPE_OF_KIND = { action: 'hands-on', decision: 'choice', checkin: 'che
 // agent: the agent called attention_publish. turn-end: the mod posted the question
 // a turn ended on (opt-in, profile auto_cards); it closes itself when answered.
 const SOURCES = ['agent', 'turn-end', 'wrap-up']
+// refusal: Auto mode refused an action after a card reply (hooks/refusal-card.tsx). A notice, not a
+// request: no answer from any queue clears it, so it takes none, and it stays on this machine.
+const REFUSAL_ONLY_TYPED = 'Auto mode blocked this after a card reply, and a card reply cannot clear it: only the user typing in the session can. It closes when they do.'
+const refusalOnlyTyped = () => ({ ok: false, error: REFUSAL_ONLY_TYPED })
 // The brief an asking agent writes while it still holds the context (0.11.0). Labels go to
 // the text-free ledger and broker attrs; situation is private text.
 const STAGES = ['early', 'mid', 'late']
@@ -296,14 +301,6 @@ function checkProblem(cmd) {
 }
 
 // --- secrets guard -----------------------------------------------------------
-const SECRET_PATTERNS = [
-  /\b(AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}/,
-  /\bsk-[A-Za-z0-9_-]{20,}/,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
-  /aws_secret_access_key\s*[=:]/i,
-]
 const ASKS_FOR_SECRET =
   /\b(paste|send|give|share|tell|provide|enter|type|reply with)\b[^.!?\n]{0,50}\b(code|otp|token|password|passphrase|secret|credentials?)\b/i
 const NEGATED = /\b(do not|don't|never|not|without)\b/i
@@ -347,6 +344,15 @@ function wrapupAnswer(db, r) {
     `${still ? `${still.trim()} ` : ''}This card closes by itself.`
 }
 
+// What the lane does with a reply once it has it.
+const CLOSES_ITSELF = 'This card was posted for you; it closes by itself, no need to call attention_resolve.'
+const recheckReply = r => `This is not proof the blocker is fixed. If it may be fixed, rerun exactly this check, alone, with your Bash tool in the foreground: \`${r.verify_command}\`. ` +
+  `A passing run closes this request for your lane and you can resume the blocked work (${r.blocked}); a failing run reopens it for the user. ` +
+  `If this is no longer needed, call attention_resolve with withdraw: true.`
+const resolveAfter = r => `When you have acted on it, call attention_resolve with id ${r.id}.`
+const afterReply = (r, db) => r.source === 'turn-end' ? CLOSES_ITSELF : r.source === 'wrap-up' ? wrapupAnswer(db, r)
+  : r.kind === 'action' ? recheckReply(r) : resolveAfter(r)
+
 // r: the request joined with this lane's row (check, blocked, redelivery, claim).
 function message(r, db) {
   if (r.kind === 'approval') return APPROVAL_DISABLED
@@ -358,12 +364,12 @@ function message(r, db) {
   if (r.source === 'turn-end')
     return r.response === 'defer'
       ? `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user saw the question you ended a turn with ("${r.title}") in their queue and DEFERRED it.${note} Continue with anything that does not depend on it. No need to call attention_resolve.`
-      : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered, from their queue, the question you ended a turn with ("${r.title}"): "${r.response_text ?? ''}". Carry on from their answer. This card was posted for you; it closes by itself, no need to call attention_resolve.`
+      : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered, from their queue, the question you ended a turn with ("${r.title}"): "${r.response_text ?? ''}". Carry on from their answer. ${CLOSES_ITSELF}`
   if (r.source === 'wrap-up')
     return r.response === 'defer'
       ? `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user deferred the wrap-up of this session's open items; they stay open. No need to call attention_resolve.`
       : `${marker(r.id, r.rev, r.redelivered, r.recheck_failures)} the user answered the wrap-up of this session's open items: "${r.response_text ?? ''}". ${wrapupAnswer(db, r)}`
-  const ack = ` When you have acted on it, call attention_resolve with id ${r.id}.`
+  const ack = ` ${resolveAfter(r)}`
   if (r.response === 'defer')
     return (
       `${head} the user DEFERRED it for now.${note} Do not wait on it: continue independent work (${r.continues}). ` +
@@ -382,11 +388,7 @@ function message(r, db) {
   }
   if (r.kind === 'action') {
     const what = r.response === 'done' ? ` the user selected DONE — RECHECK.${note}` : ` the user replied: "${r.response_text ?? ''}".`
-    return (
-      `${head}${what} This is not proof the blocker is fixed. If it may be fixed, rerun exactly this check, alone, with your Bash tool in the foreground: \`${r.verify_command}\`. ` +
-      `A passing run closes this request for your lane and you can resume the blocked work (${r.blocked}); a failing run reopens it for the user. ` +
-      `If this is no longer needed, call attention_resolve with withdraw: true.`
-    )
+    return `${head}${what} ${recheckReply(r)}`
   }
   switch (r.response) {
     case 'ack':
@@ -403,6 +405,15 @@ const LANE_JOIN = `SELECT r.*, l.lane, l.delivery_rev, l.delivered_at, l.redeliv
   FROM request_lanes l JOIN requests r ON r.id = l.request_id`
 const WATCHABLE = `r.kind = 'action' AND r.response IS NOT NULL AND r.response NOT IN ('defer','withdrawn')
   AND r.state != 'superseded' AND l.delivery IN ('delivered','recheck') AND l.outcome = 'open'`
+
+// The session that asked submits this answer itself, from the person's press (hooks/answer-here.ts).
+// It stays pending until that session says it arrived, so the queue still delivers it if it does not.
+function answeredHere(db, id, a) {
+  const { lane, token } = a.here ?? {}
+  if (a.response !== 'reply' || !lane || ownershipProblem(db, lane, token)) return {}
+  const r = db.prepare(`${LANE_JOIN} WHERE l.request_id = ? AND l.lane = ? AND r.origin_lane = l.lane AND l.outcome = 'open' AND l.delivery = 'pending'`).get(id, lane)
+  return r ? { here: { marker: marker(r.id, r.delivery_rev), next: afterReply(r, db) } } : {}
+}
 
 const NO_RECHECK = 'recheck_failures = 0, recheck_at = NULL, recheck_failed_at = NULL, recheck_retries = NULL'
 
@@ -583,7 +594,7 @@ function carriedFrom(db, id, lane) {
 // check: only say whether it would move, without writing.
 function handOver(db, id, { check = false } = {}) {
   const r = id ? getReq(db, id) : null
-  if (!r || r.kind === 'approval' || ['resolved', 'superseded', 'withdrawn'].includes(r.state) || !isParked(db, r.origin_lane)) return false
+  if (!r || r.kind === 'approval' || r.kind === 'refusal' || ['resolved', 'superseded', 'withdrawn'].includes(r.state) || !isParked(db, r.origin_lane)) return false
   const copies = reqLanes(db, id).filter(l => l.lane !== r.origin_lane && !isParked(db, l.lane) && carriedFrom(db, id, l.lane) === r.origin_lane)
   // One that is running, before one that has ended; of several alike, the one that joined last.
   const copy = copies.findLast(l => laneOwner(db, l.lane)) ?? copies.at(-1)
@@ -597,7 +608,7 @@ function handOver(db, id, { check = false } = {}) {
 }
 // Open cards of lanes that have said so, for the sync to hand over. Read-only.
 const parkedCards = db => db.prepare(`SELECT r.id FROM requests r JOIN lanes l ON l.lane = r.origin_lane
-  WHERE r.${OPEN} AND r.kind != 'approval' AND l.parked_at IS NOT NULL`).all().map(r => r.id).filter(id => handOver(db, id, { check: true }))
+  WHERE r.${OPEN} AND r.kind NOT IN ('approval','refusal') AND l.parked_at IS NOT NULL`).all().map(r => r.id).filter(id => handOver(db, id, { check: true }))
 
 // Waiting cards that no longer match their items: settled by a session still running a version that
 // left the card alone, or left behind by a copy that took the items. Read-only; the caller takes the
@@ -625,8 +636,24 @@ function saidHere(db, lane, quote, since) {
   })
 }
 
+// The notices a lane has open. While it has one, its open items wait: they can name the blocked action,
+// and accepting them would be one more card reply that Auto mode does not take.
+const openRefusals = (db, lane) => db.prepare(`SELECT r.* FROM requests r JOIN request_lanes l ON l.request_id = r.id
+  WHERE l.lane = ? AND l.outcome = 'open' AND r.kind = 'refusal' AND r.${OPEN} ORDER BY r.created_at`).all(lane)
+function closeRefusals(db, lane, note, only = () => true) {
+  const t = now()
+  return openRefusals(db, lane).filter(only).map(r => {
+    db.prepare('UPDATE requests SET note = ?, rev = rev + 1, updated_at = ? WHERE id = ?').run(note, t, r.id)
+    db.prepare("UPDATE request_lanes SET outcome = 'withdrawn', outcome_at = ? WHERE request_id = ? AND outcome = 'open'").run(t, r.id)
+    event(db, r.id, lane, 'refusal_closed', { note })
+    recompute(db, r.id)
+    return r.id
+  })
+}
+
 // One card for the open items of these lanes, oldest first; null when there are none to show.
-function wrapupCard(db, lanes) {
+function wrapupCard(db, all) {
+  const lanes = all.filter(l => !openRefusals(db, l).length)
   const items = lanes.flatMap(l => db.prepare(`SELECT * FROM items WHERE lane = ? AND ${UNWRAPPED} ORDER BY raised_at`).all(l, isoAgo(WRAPUP_KEPT_MS())))
   if (!items.length) return null
   const t = now()
@@ -674,7 +701,11 @@ function sweepWrapups(db) {
   const gone = {}
   for (const q of quietLanes(db)) {
     if (laneOwner(db, q.lane)) wrapupCard(db, [q.lane])
-    else (gone[q.cwd ?? ''] ??= []).push(q.lane)
+    else {
+      // Nobody is left to type there: its notice would hold the items back for good.
+      closeRefusals(db, q.lane, 'the session is gone')
+      ;(gone[q.cwd ?? ''] ??= []).push(q.lane)
+    }
   }
   for (const lanes of Object.values(gone)) wrapupCard(db, lanes)
 }
@@ -890,13 +921,66 @@ const commands = {
       event(db, id, a.lane, 'published', { kind: a.kind })
       if (a.supersedes) {
         const old = getReq(db, a.supersedes)
-        if (old && !['resolved', 'superseded', 'withdrawn'].includes(old.state)) {
+        if (old && old.kind !== 'refusal' && !['resolved', 'superseded', 'withdrawn'].includes(old.state)) {
           db.prepare("UPDATE requests SET state = 'superseded', superseded_by = ?, rev = rev + 1, updated_at = ? WHERE id = ?").run(id, t, old.id)
           db.prepare("UPDATE request_lanes SET delivery = 'none' WHERE request_id = ? AND delivery = 'pending'").run(old.id)
           event(db, old.id, a.lane, 'superseded', { by: id })
         }
       }
       return { ok: true, id, deduped: false, state: 'awaiting_human' }
+    })
+  },
+
+  // --- refusals after a card reply (docs/scenarios.md, When Auto mode refuses) ------------------
+  // One notice per refused call: the same call refused again while it is open adds none.
+  refused(db, a) {
+    const f = a.refusal ?? {}
+    for (const [k, v] of Object.entries({ lane: a.lane, key: a.key, title: a.title, reply_to: a.reply_to, action: f.action, text: f.text }))
+      if (!v || typeof v !== 'string') return { ok: false, error: `missing ${k}` }
+    if (!['approval', 'review'].includes(f.copy)) return { ok: false, error: 'copy must be approval or review' }
+    const refusal = { reply_to: a.reply_to, action: f.action, effect: f.effect ?? null, says: f.says ?? null, copy: f.copy, text: f.text, ...(f.subagent ? { subagent: true } : {}) }
+    if (SECRET_PATTERNS.some(p => p.test(`${a.title}\n${Object.values(refusal).join('\n')}`))) return { ok: false, error: 'the action looks like it contains a credential; it was not stored' }
+    return tx(db, () => {
+      const owned = ownershipProblem(db, a.lane, a.token)
+      if (owned) return { ok: false, error: owned }
+      const existing = openRefusals(db, a.lane).find(r => r.dedupe_key === a.key)
+      if (existing) return { ok: true, id: existing.id, deduped: true }
+      // key is `call:target`. The same call on a target that has moved: the older notice describes something else now.
+      const call = a.key.split(':')[0]
+      if (a.key.includes(':')) closeRefusals(db, a.lane, 'the same call was refused again on a changed target', r => String(r.dedupe_key).split(':')[0] === call)
+      const t = now()
+      let id
+      do id = 'nk-' + randomBytes(2).toString('hex')
+      while (getReq(db, id))
+      db.prepare(`INSERT INTO requests (id, kind, title, ask, blocked, continues, defer_consequence, dedupe_key, origin_lane, ask_type, source, brief, local, state, rev, created_at, updated_at)
+                  VALUES (?, 'refusal', ?, ?, 'the action below', 'whatever does not depend on it', 'the action stays blocked', ?, ?, 'hands-on', 'refusal', ?, 1, 'awaiting_human', 1, ?, ?)`)
+        .run(id, a.title, `After you replied on ${a.reply_to}, Auto mode blocked this action. A card reply cannot clear it.`, a.key, a.lane, JSON.stringify({ refusal }), t, t)
+      db.prepare('INSERT INTO request_lanes (request_id, lane, session, cwd, joined_at) VALUES (?,?,?,?,?)').run(id, a.lane, a.session ?? null, a.cwd ?? null, t)
+      event(db, id, a.lane, 'published', { kind: 'refusal' })
+      return { ok: true, id, deduped: false }
+    })
+  },
+
+  // The question the session's turn ended on, shown on its open notices instead of on a card.
+  'refusal-question'(db, a) {
+    return tx(db, () => {
+      const owned = ownershipProblem(db, a.lane, a.token)
+      if (owned) return { ok: false, error: owned }
+      const open = openRefusals(db, a.lane).filter(r => !Array.isArray(a.ids) || a.ids.includes(r.id))
+      const question = String(a.question ?? '').slice(0, 400)
+      if (question && !SECRET_PATTERNS.some(p => p.test(question))) for (const r of open) {
+        const brief = JSON.parse(r.brief)
+        db.prepare('UPDATE requests SET brief = ?, updated_at = ? WHERE id = ?').run(JSON.stringify({ ...brief, refusal: { ...brief.refusal, question } }), now(), r.id)
+      }
+      return { ok: true, attached: open.length }
+    })
+  },
+
+  'refusals-close'(db, a) {
+    return tx(db, () => {
+      const owned = ownershipProblem(db, a.lane, a.token)
+      if (owned) return { ok: false, error: owned }
+      return { ok: true, closed: closeRefusals(db, a.lane, a.note ?? 'the person typed in the session') }
     })
   },
 
@@ -978,6 +1062,7 @@ const commands = {
       const r = getReq(db, a.id)
       if (!r) return { ok: false, error: 'unknown' }
       if (r.kind === 'approval') return disabledApproval()
+      if (r.kind === 'refusal') return refusalOnlyTyped()
       const answerable = isWaiting(r)
       if (!answerable && r.source === 'wrap-up' && reqLanes(db, r.id).some(l => l.outcome === 'settled'))
         return { ok: false, error: 'stale', closed: true, detail: `the card closed by itself: ${r.note}` }
@@ -997,7 +1082,7 @@ const commands = {
       const via = typeof a.via === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(a.via) ? a.via : null
       event(db, r.id, null, 'responded', { response: a.response, rev, ...(via ? { via } : {}) })
       const late = r.source === 'wrap-up' ? settleWrapup(db, r, a.response === 'reply' ? a.text : null, via, Array.isArray(a.shown) ? a.shown : []) : []
-      return { ok: true, id: r.id, rev, state: recompute(db, r.id), ...(late.length ? { already_settled: late } : {}) }
+      return { ok: true, id: r.id, rev, state: recompute(db, r.id), ...(late.length ? { already_settled: late } : {}), ...answeredHere(db, r.id, a) }
     })
   },
 
@@ -1251,6 +1336,8 @@ const commands = {
       const owned = ownershipProblem(db, a.lane, a.token)
       if (owned) return { ok: false, error: owned }
       const id = wrapupCard(db, [a.lane])
+      // After the card, so items held for a notice are not put on one as the session goes.
+      if (a.ended) closeRefusals(db, a.lane, 'the session ended')
       // The session is ending: it lets go of its lane now, so an answer given in the next seconds is
       // not left waiting for a session that will never take it. A resume takes the lane back.
       if (a.ended) db.prepare('UPDATE lanes SET owner_token = NULL WHERE lane = ? AND owner_token = ?').run(a.lane, a.token ?? '')
@@ -1287,6 +1374,7 @@ const commands = {
       const r = getReq(db, a.id)
       const l = r && getLane(db, a.id, a.lane)
       if (!r || !l) return { ok: false, error: `no request ${a.id} for lane ${a.lane}` }
+      if (r.kind === 'refusal') return refusalOnlyTyped()
       const t = now()
       if (a.withdraw) {
         if (l.outcome !== 'open') return { ok: true, already: true, state: r.state }
@@ -1431,6 +1519,7 @@ const commands = {
     if (rows.length === 0) return { ok: true, text: '', owner }
     const lines = rows.map(r => {
       if (r.kind === 'approval') return `- ${r.id} approval DISABLED: ${r.title}. ${APPROVAL_DISABLED}`
+      if (r.kind === 'refusal') return `- ${r.id} ${r.title}. ${REFUSAL_ONLY_TYPED}`
       const approved = r.kind === 'approval' && r.response === 'approve'
         ? ` (scope «${r.scope}»${r.claimed_at ? `; ALREADY CLAIMED at ${r.claimed_at}, do not perform again` : ''})`
         : ''

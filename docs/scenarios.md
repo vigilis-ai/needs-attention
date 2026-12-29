@@ -29,6 +29,8 @@ Each scenario is played by the tests from invented conversations in `tests/sampl
 | S12 | Answers from the pane while typing in the session | The pane's answer is delivered; nothing closes twice | Works |
 | S13 | Types a terminal command or a path | Not a reply: the card stays open | Works |
 | S14 | Sends the conversation to the background, or branches it, so it goes on under a new session id | Its cards and items go with it, or both sessions show them | Works |
+| S15 | Answers a card, and Auto mode refuses what the session then tries | A notice on this machine sends them to the session; nothing asks for it again by card | Works |
+| S16 | Says yes on a card in the terminal of the session that asked | The answer starts a turn that counts as theirs, so the push or other action can go ahead | Works (29 Dec 2026, a push to a test repo in Auto mode) |
 
 A **Gap** has at least one sample showing what is missed today (`items` and `gap` in the samples). S3 works when the person moves on with a question. An instruction about something else still reads as an answer.
 
@@ -46,6 +48,31 @@ The original of a conversation sent to the background has no session any more: t
 - **The agent is told what is still unanswered** with the person's next message, so it can close what that message settled or the work has made moot, with a note.
 
 When a rule cannot tell, the card stays open: an extra card costs a dismissal, a lost one costs the decision.
+
+## When a yes on a card counts as approval
+
+Claude Code lets a prompt submitted from the person's own press start a turn that counts as theirs (S16).
+
+- **What counts.** Go ahead, an option or a Reply, given in the terminal pane of the session that asked. The message quotes the question as the card showed it and the person's answer, and says it covers nothing more. The card shows the question and long options in full, so nothing is agreed to unseen.
+- **Production.** The yes counts there too. The card says it asks because the action reaches production, and the message carries that line. The agent marks it (impact prod); a go-ahead that only names production says "may". Shown live on 29 Dec 2026: a push to the `production` branch of a test repo, in Auto mode, with settings that said such a press counts. Settings that say card replies cannot approve production may still stop it.
+- **What does not.** An answer from another session's pane, a desktop pane, a broker or a phone. It arrives as a message from this mod, as before, and a card that may need approval says to answer in the asking session. Defer, Done and Ack approve nothing and go the same way.
+- **Mid-turn.** An answer that may approve an action waits for the running turn to end and then starts its own, because one slipped into a running turn could not count as the person's. That means any answer to a go-ahead or wrap-up card, to a decision marked as touching production or customers, or to a decision where the question, an option or the answer names an action such as push, merge or deploy. Any other answer reaches the running turn. This is a guess from the words: an approval it misses still arrives, as a message from the plugin.
+- **What the approval is not.** The answer's turn asks the agent to do what the card asked and nothing more. The plugin does not tie later tool calls to that action; Auto mode and your permission rules still judge each one. **Push this commit** is the one that checks the exact command.
+- **Once.** The store counts the answer as delivered when its turn starts. If Claude Code drops it, or its turn has not started after a minute of an idle session, the queue delivers it as an ordinary message.
+- **Who decides.** Claude Code decides whether a person pressed, and Auto mode and the person's rules decide whether the action runs. An explicit rule can still refuse it.
+
+## When Auto mode refuses
+
+An answer that arrived as a message does not count as the person's approval, and an explicit rule can refuse even one that does. Answering a second card about the same action rarely changes that, so the mod stops asking by card and says where approval counts (S15).
+
+- **When.** From the delivery of a card reply until the person next types in the session, a call Auto mode refuses gives one notice. That holds for any tool, and for subagents. The timing says when to tell them, never what they approved. A deferral does not count, and neither does an outage or a denial with no verdict.
+- **What it does to other cards.** While a notice is open, a question about the refused action (it names the same work, or nothing else it could mean) is shown on the notice, whether a turn ends on it or the agent posts it. Any other question gets its own card, also when it asks to approve something, or asks for the same kind of action on another branch, repository or pull request. The match is on words, so it can be wrong either way. The session's open items wait for the notice to close before they go on a wrap-up card.
+- **What it can do.** Copy. No queue can answer it, it never leaves this machine, and nothing in it submits, retries or approves.
+- **Copy approval text** is offered when the whole action is one readable command or one named target and its own words state its effect. What Claude said of the call is marked as Claude's words, and never stands in for an effect: a command the mod cannot read an effect from gets the review prompt. A production flag is named, but it says where a command acts, not what it does, so it is not enough either. A push names its destination, and the text holds only while the commit and the remote address are the ones it gives. The same push refused again after either moved replaces the notice. A pull request merge has to state its repository, number and commit.
+- **Copy review prompt** is offered for the rest: scripts, compound commands, agent launches, file changes, a connector call with content too long to show, a pull request merge that leaves out its repository, number or commit, and anything that may hold a credential, which is not shown at all.
+- **When it closes.** When the person next types in the session, when the session ends, or when they dismiss it. If the session died without ending, its notice closes when its open items go on a wrap-up card.
+
+Two limits. A reload of the mod forgets the last reply, so a refusal before the next one gives no notice. Items held for a session that has ended go on a wrap-up card later, as those of any ended session do.
 
 ## Closing blocks
 

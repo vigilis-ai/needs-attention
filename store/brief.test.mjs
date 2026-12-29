@@ -2,6 +2,7 @@
 // opt-in broker config.
 import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { ANSWER_THERE } from './approval.mjs'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -76,9 +77,17 @@ test('broker-asks: the ledger record plus state, marker, remote, options, attrs 
   assert.equal(a.remote, 'session_01AbC')
   assert.deepEqual(a.options, ['Go ahead', 'Wait'])
   assert.deepEqual(a.attrs, { stage: 'late', impact: 'prod', source: 'agent', domain: 'release-ops' })
-  assert.deepEqual(a.brief, { situation: 'Built and tested.', decision: 'Ship it?' })
+  assert.deepEqual(a.brief, { situation: `Built and tested.\n\n${ANSWER_THERE}`, decision: 'Ship it?' })
   // The broker takes its fixed core only: no ledger-only fields.
   for (const k of ['domain', 'outcome', 'source']) assert.equal(k in a, false, k)
   assert.equal(a.recommendation, null)
   for (const k of Object.keys(a.attrs)) assert.match(k, /^[a-z][a-z0-9_]{0,31}$/)
+})
+
+test('a brief too long for the broker keeps the line that says where a yes counts', async () => {
+  const { fitBrief } = await import('./ledger.mjs')
+  const b = fitBrief({ situation: 'x'.repeat(5000), decision: 'Push?' }, `\n\n${ANSWER_THERE}`, 600)
+  assert.ok(Buffer.byteLength(JSON.stringify(b)) <= 600)
+  assert.ok(b.situation.endsWith(ANSWER_THERE))
+  assert.equal(b.decision, 'Push?')
 })

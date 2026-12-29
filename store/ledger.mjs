@@ -18,6 +18,7 @@ import { closeSync, openSync, readFileSync, realpathSync, rmSync, statSync, utim
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { open } from './aq.mjs'
+import { ANSWER_THERE, mayNeedApproval } from './approval.mjs'
 import { dataPaths } from './paths.mjs'
 import { loadOverlay } from './overlay.mjs'
 import { installId, queueInstallId } from './install.mjs'
@@ -200,15 +201,19 @@ function fitOptions(full) {
   }
   return labels
 }
-function fitBrief(b) {
+// `note` ends the situation, and is never what is cut.
+export function fitBrief(brief, note = '', max = BROKER_BRIEF_MAX) {
+  const b = { ...brief, situation: `${brief.situation ?? ''}${note}` }
   const size = o => Buffer.byteLength(JSON.stringify(o))
-  if (size(b) <= BROKER_BRIEF_MAX) return b
+  if (size(b) <= max) return b
   const out = { ...b }
   if (out.options) out.options = out.options.map(({ label }) => ({ label }))
   for (const k of ['situation', 'decision']) {
-    const over = size(out) - BROKER_BRIEF_MAX
+    const over = size(out) - max
     if (over <= 0 || !out[k]) continue
-    out[k] = `${out[k].slice(0, Math.max(0, out[k].length - over - 2))}…`
+    const tail = k === 'situation' ? note : ''
+    const text = out[k].slice(0, out[k].length - tail.length)
+    out[k] = `${text.slice(0, Math.max(0, text.length - over - 3))}…${tail}`
   }
   return out
 }
@@ -218,6 +223,7 @@ export function toBrokerAsk(r, lanes, install = installId()) {
   // recommendation (an option label) is core, and the ledger-only outcome stays off.
   const { domain, outcome, source, answeredVia, attrs: _ledgerAttrs, ...core } = rec
   const { recommendation = null, ...rest } = r.attrs ? JSON.parse(r.attrs) : {}
+  const elsewhere = mayNeedApproval({ ...r, attrs: rest, options: r.options ? JSON.parse(r.options) : null }) ? `\n\n${ANSWER_THERE}` : ''
   const attrs = { ...rest, source: r.source ?? 'agent', ...(r.domain ? { domain: r.domain } : {}), ...(itemsSettled(lanes) ? { closed_by: 'items-settled' } : {}) }
   const brief = r.brief ? JSON.parse(r.brief) : {}
   const full = (r.options ? JSON.parse(r.options) : r.ask_type === 'go-ahead' ? ['Go ahead'] : []).map(oneLine).filter(Boolean)
@@ -239,7 +245,7 @@ export function toBrokerAsk(r, lanes, install = installId()) {
     brief: fitBrief({
       situation: brief.situation ?? r.ask, decision: r.title,
       ...(shortened ? { options: options.map((label, i) => (label === full[i] ? { label } : { label, consequence: `In full: ${full[i]}` })) } : {}),
-    }),
+    }, elsewhere),
   }
 }
 export function brokerAsks(db, ids, install = queueInstallId(db)) {
