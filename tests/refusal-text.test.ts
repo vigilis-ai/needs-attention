@@ -264,3 +264,14 @@ test('a production flag says where a command acts, not what it does, so alone it
   const r = bash('x delete app-one --prod', '')
   expect([r.copy, r.effect]).toEqual(['approval', 'Acts on production. Deletes what it names.'])
 })
+
+test('a dry run says it changes nothing on the remote', () => {
+  for (const c of ['git push --dry-run origin HEAD:main', 'git push -n origin HEAD:main', 'git push -nf origin HEAD:main', 'git push --dry-run origin :old']) {
+    const { effect } = bash(c, 'Push it', {}, TO)
+    expect(`${c}: ${effect}`).toBe(`${c}: Dry run: changes nothing on origin.`)
+  }
+  expect(bash('git push origin HEAD:main', '', {}, TO).effect).toContain('Updates main on origin.')
+  // The later flag wins, so this one pushes.
+  const undone = bash('git push --dry-run --no-dry-run origin HEAD:main', '', {}, TO)
+  expect([undone.copy, undone.effect?.includes('Updates main on origin.')]).toEqual(['review', true])
+})

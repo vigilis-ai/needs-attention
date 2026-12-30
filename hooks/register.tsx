@@ -808,7 +808,8 @@ async function poll($: any) {
       await update($, queueFault, () => error)
       return
     }
-    if (fault) { fault = null; await update($, queueFault, () => null) }
+    // The kept error outlives a reload of this module, which starts with no fault of its own.
+    if (fault || await read($, queueFault)) { fault = null; await update($, queueFault, () => null) }
     isLaneRead = true
     isOwner = !!s.owner
     if (!isOwner && !warnedNotOwner) {

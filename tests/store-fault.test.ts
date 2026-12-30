@@ -68,3 +68,18 @@ test('a lane another session holds is still reported as that', async ($, on) => 
   const f = await open($, on, () => says(synced({ owner: false, holder: 'other' })))
   expect((await f.publish()).error).toContain('held by another live session')
 })
+
+test('an error kept across a reload clears once the queue reads again', async ($, on) => {
+  // The reloaded module knows of no error; the pane still shows the kept one.
+  let kept: any = { value: 'unable to open database file', version: 1 }
+  on('state.get', (_: any, e: any, next: any) => (e.key === 'queueFault' ? { value: kept } : next(e)))
+  on('state.set', (_: any, e: any, next: any) => {
+    if (e.key !== 'queueFault') return next(e)
+    kept = { value: e.value, version: kept.version + 1 }
+    return { value: { isSet: true, version: kept.version } }
+  })
+  const f = await open($, on, () => says(synced()))
+  expect((await f.publish()).ok).toBe(true)
+  expect(kept.value).toBeNull()
+  expect(await f.ui.find({ type: 'Text', text: /unable to open database file/ })).toBeUndefined()
+})

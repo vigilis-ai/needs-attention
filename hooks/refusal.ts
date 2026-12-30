@@ -101,7 +101,7 @@ function readable(command: unknown): { dir: string | null; words: string[] } | n
   return { dir: parts.length > 1 ? parts[0][1] : null, words }
 }
 
-type Push = { cwds: string[]; remote: string; force: boolean; wide: boolean; refs: { from: string; to: string }[]; deletes: string[] }
+type Push = { cwds: string[]; remote: string; force: boolean; wide: boolean; isDry: boolean; refs: { from: string; to: string }[]; deletes: string[] }
 function pushOf(command: unknown, cwd: string): Push | null {
   const r = readable(command)
   if (!r || r.words[0] !== 'git') return null
@@ -113,15 +113,16 @@ function pushOf(command: unknown, cwd: string): Push | null {
     cwds.push(r.words[i + 1])
   }
   if (r.words[i] !== 'push') return null
-  const p: Push = { cwds, remote: '', force: false, wide: false, refs: [], deletes: [] }
+  const p: Push = { cwds, remote: '', force: false, wide: false, isDry: false, refs: [], deletes: [] }
   const names: string[] = []
   let deleting = false
   for (const w of r.words.slice(i + 1)) {
     if (!w.startsWith('-')) names.push(w)
     else if (/^--force/.test(w)) p.force = true
     else if (w === '--delete') deleting = true
-    else if (/^-[a-z]+$/.test(w) && !/[^ufdqvn]/.test(w.slice(1))) { p.force ||= w.includes('f'); deleting ||= w.includes('d') }
-    else if (!['--set-upstream', '--no-verify', '--verbose', '--quiet', '--porcelain', '--progress', '--dry-run', '--atomic'].includes(w)) p.wide = true
+    else if (w === '--dry-run') p.isDry = true
+    else if (/^-[a-z]+$/.test(w) && !/[^ufdqvn]/.test(w.slice(1))) { p.force ||= w.includes('f'); deleting ||= w.includes('d'); p.isDry ||= w.includes('n') }
+    else if (!['--set-upstream', '--no-verify', '--verbose', '--quiet', '--porcelain', '--progress', '--atomic'].includes(w)) p.wide = true
   }
   p.remote = names[0] ?? ''
   for (const spec of names.slice(1)) {
@@ -187,7 +188,8 @@ const isOnProduction = (words: string[]) =>
     (w.includes('=') && STAGE_FLAG.test(w.split('=')[0]) && PRODUCTION.test(w.slice(w.indexOf('=') + 1))))
 function effectOf(words: string[], push: Push | null, merge: Merge | null): string | null {
   const out: string[] = []
-  if (push) {
+  if (push?.isDry && !push.wide) out.push(`Dry run: changes nothing on ${push.remote}.`)
+  else if (push) {
     for (const d of push.deletes) out.push(`Deletes ${d} on ${push.remote}.`)
     for (const r of push.refs) out.push(`Updates ${r.to === 'HEAD' ? 'the branch of the same name' : r.to.replace(/^refs\/heads\//, '')} on ${push.remote}.`)
     if (push.force) out.push('Can overwrite history there.')
