@@ -17,17 +17,20 @@
 //  - draws the "Needs Attention" pane.
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
+import { closeNotices, holdQuestion, noteRefusal, refusalBody, refusalButtons, replied } from './refusal-card.tsx'
 import { rejectUnapprovedPushPrompt, clearPushApproval, completePushTurn, guardPushCall, isReviewedPush, pushApprovalTool, registerPushApproval, renderPushApproval, runReviewedPush, startPushTurn } from './push-approval.tsx'
 
 import type { NkRequest, NkSnapshot, NkLane } from '../types'
-import { endingTail, leftNote, itemsOfTurn, missedCardOf, openLineOf, parseBriefLine, withoutOpenLine, replacedBy, settledBy, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
+import { endingTail, replyKind, leftNote, itemsOfTurn, missedCardOf, openLineOf, parseBriefLine, withoutOpenLine, replacedBy, settledBy, stripMd, SUBCOMMANDS, subcommandOf, turnEndCardOf, domainOf, workLinksOf, WORLD } from './detect.ts'
 import type { TurnEndCard } from './detect.ts'
 import * as trace from './trace.ts'
 import { AUTH_HINT, authFailureReported, awsCredentialAction, credentialCardHint, openActionForCheck, briefPrompt, publishSchema, itemsPrompt, itemsText, leftOutText, ITEM_SCHEMA, ITEM_TOOL_DESCRIPTION } from '../store/tools.mjs'
 import { edge as EDGE } from '../edges/active.mjs'
+import { answerArrived, answerIn, beginAnswer, canAnswerHere, checkAnswer, dropAnswer, forgetAnswers, isAnsweringHere, shownAsk, submitAnswer } from './answer-here.ts'
+import { mayNeedApproval, whyItAsks } from '../store/approval.mjs'
 import * as diag from './diag.ts'
 import { dismissNote, matchDismiss, parseDismissArgs } from './dismiss.ts'
-import { aq, dlog, insightsCmd, ledger, sendLedger, storeEnv } from './store-client.ts'
+import { OLD_NODE, aq, dlog, insightsCmd, ledger, sendLedger, storeEnv } from './store-client.ts'
 import { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, WAKE_SETTLE_MS, brokerAnswerFits, brokerFailed, brokerListen, brokerStandIn, brokerOnly, brokerPublish, doctorHint, edgeCall, edgeDiag, edgeOnline, edgeState, goOffline, hasSession, isNetworkFailure, isNoSession, markerOf, net, noSession } from './broker.ts'
 export { BROKER_ONLY, DEFAULT_PROBE_URL, EDGE_CALL_TIMEOUT_MS, WAKE_GAP_MS, brokerAnswerFits, brokerOnly, doctorHint, isNetworkFailure }
 import type { EdgeHost } from './broker.ts'
@@ -60,6 +63,7 @@ export function paneOrder(rs: NkRequest[], now: number) {
 const snapshot = atom({ plugin: 'needs-attention', key: 'snapshot' } as const, null, { shape: 'snap-2' })
 const replyTo = atom({ plugin: 'needs-attention', key: 'replyTo' } as const, null)
 const flash = atom({ plugin: 'needs-attention', key: 'flash' } as const, null)
+const queueFault = atom({ plugin: 'needs-attention', key: 'queueFault' } as const, null)
 const ownerToken = atom({ plugin: 'needs-attention', key: 'ownerToken' } as const, null)
 // When this process first loaded the mod, kept across hot reloads like the token: of two processes
 // on one conversation, the newer holds the lane.
@@ -154,6 +158,9 @@ let isPaneLane = false
 let isBusy = false
 let isOwner = false
 let warnedNotOwner = false
+// Set while the queue cannot be read. Until a read says who holds the lane, nobody is said to.
+let fault: { error: string; next?: string } | null = null
+let isLaneRead = false
 let isPolling = false
 let needsBrief = true
 let watch: { id: string; verify_command: string }[] = []
@@ -190,6 +197,8 @@ async function carryOver($: any) {
   }
 }
 
+const me = () => ({ lane, token, cwd })
+
 async function postTurnEndCard($: any, text: string) {
   if (paused) return
   const ov = await aq($, 'overlay', {})
@@ -197,7 +206,7 @@ async function postTurnEndCard($: any, text: string) {
   // The open items block is not part of the question the turn ended on.
   const ending = itemsOn ? withoutOpenLine(text) : text
   const c = turnEndCardOf(ending)
-  if (c) await publishTurnEndCard($, c, ending)
+  if (c && !(await holdQuestion($, me(), lastRequests, stripMd(c.title), '', ending))) await publishTurnEndCard($, c, ending)
 }
 
 // The items a turn ended with: new ones raised, repeated ones counted (docs/scenarios.md, Open items).
@@ -312,7 +321,7 @@ async function stats($: any, args: string[]) {
   // This machine's queue: every repo's sessions share it.
   const l = await aq($, 'list', { all: true })
   if (l.ok) {
-    const mine = ((l.requests ?? []) as NkRequest[]).filter(r => r.kind !== 'approval' && r.created_at >= since)
+    const mine = ((l.requests ?? []) as NkRequest[]).filter(r => r.kind !== 'approval' && r.kind !== 'refusal' && r.created_at >= since)
     const answered = mine.filter(r => r.responded_at)
     const open = mine.filter(r => !['resolved', 'superseded', 'withdrawn'].includes(r.state) && (!r.response || r.response === 'defer'))
     const byRepo: Record<string, number> = {}
@@ -561,6 +570,7 @@ function insightsView(ui: any, data: any, width: number, $: any, keyOnly = false
 // /needs-attention pause | resume, for this session's lane only.
 async function setPaused($: any, on: boolean) {
   if (!lane) return { text: 'needs-attention: this session has no lane yet; try again in a moment.' }
+  if (fault) return { text: `needs-attention: not ${on ? 'paused' : 'resumed'}: ${fault.error}` }
   if (!isOwner) return { text: `needs-attention: lane "${lane}" is held by another window; ${on ? 'pause' : 'resume'} there.` }
   const res = await aq($, 'pause', { lane, token, paused: on })
   if (!res.ok) return { text: `needs-attention: not ${on ? 'paused' : 'resumed'}: ${res.error}` }
@@ -700,7 +710,9 @@ const normalize = (c: string) => String(c ?? '').trim().replace(/[ \t]+/g, ' ')
 function pressed($: any, name: string, fn: () => unknown) {
   return () => {
     diag.note('press', name)
-    void Promise.resolve().then(fn).catch(async (err: unknown) => {
+    // Returned, so the work is still part of the press while it runs: an answer submitted from it
+    // counts as the person's only then.
+    return Promise.resolve().then(fn).then(() => {}, async (err: unknown) => {
       dlog($, `needs-attention: pane ${name} failed: ${String(err).slice(0, 200)}`)
       await update($, flash, () => `${name} failed: ${String(err).slice(0, 120)}`).catch(() => {})
     })
@@ -716,12 +728,15 @@ async function inConversation($: any, marker: string) {
 }
 
 // At-least-once into the conversation, never twice for one marker in one conversation.
-async function deliver($: any, d: { id: string; rev: number; marker: string; message: string }) {
+async function deliver($: any, d: { id: string; rev: number; marker: string; message: string; response?: string | null }) {
+  if (isAnsweringHere(d.id, Number(await $.clock.now()), isBusy)) return
   if (acked.has(d.marker)) return
   if (!injected.has(d.marker)) {
     if (await inConversation($, d.marker)) {
       injected.add(d.marker)
     } else {
+      // Before the message goes: its turn can be refused something before this call returns.
+      const before = d.response === 'defer' ? undefined : replied(d.id)
       try {
         if (isBusy) {
           const r = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: d.message }] } })
@@ -732,6 +747,7 @@ async function deliver($: any, d: { id: string; rev: number; marker: string; mes
           if (r && 'drop' in r && r.drop) throw new Error(`submit dropped: ${r.drop}`)
         }
       } catch (err) {
+        if (before !== undefined) replied(before)
         // A process whose conversation went on elsewhere cannot take an answer either: it says so
         // at the next sync, and the store gives the card to the copy.
         if (isNoSession(err)) noSession($, Number(await $.clock.now()))
@@ -785,7 +801,16 @@ async function poll($: any) {
       // A process left without a session says so, and does not offer to stand in for others.
       ...(edgeState.noSession ? { parked: true } : edgeState.server && !net.offlineSince && t >= edgeState.standInQuietUntil ? { stand_in: true } : {}) })
     if (!firstSyncDone) { firstSyncDone = true; trace.startupStep('first queue sync done', null, s.ok ? undefined : `failed: ${String(s.error).slice(0, 80)}`) }
-    if (!s.ok) return
+    if (!s.ok) {
+      const error = String(s.error ?? 'the queue could not be read')
+      if (error.startsWith(OLD_NODE) && fault?.error !== error) $.ui.toast(error)
+      fault = { error, next: s.next }
+      await update($, queueFault, () => error)
+      return
+    }
+    // The kept error outlives a reload of this module, which starts with no fault of its own.
+    if (fault || await read($, queueFault)) { fault = null; await update($, queueFault, () => null) }
+    isLaneRead = true
     isOwner = !!s.owner
     if (!isOwner && !warnedNotOwner) {
       warnedNotOwner = true
@@ -842,7 +867,7 @@ async function poll($: any) {
           if (r.kind === 'approval') continue
           if (!seenIds.has(r.id)) {
             $.ui.toast(`Needs Attention: ${r.title} (${r.origin_lane})`)
-            void $.ui.notify(`${r.kind}: ${r.title}`, { title: `Needs Attention · ${r.origin_lane}` })
+            void $.ui.notify(r.kind === 'refusal' ? r.title : `${r.kind}: ${r.title}`, { title: `Needs Attention · ${r.origin_lane}` })
           }
         }
       }
@@ -861,10 +886,17 @@ function kick($: any) {
   poll($).catch(() => {})
 }
 
-async function respond($: any, r: NkRequest, response: string, text?: string) {
+async function respond($: any, r: NkRequest, response: string, text?: string, surface = '') {
   // A wrap-up card's list can shrink between being drawn and being answered: say which items it had.
   const shown = r.source === 'wrap-up' ? [...r.ask.matchAll(/^- (it-[0-9a-f]{6}):/gm)].map(m => m[1]) : undefined
-  const res = await aq($, 'respond', { id: r.id, rev: r.rev, response, text, via: 'pane', ...(shown ? { shown } : {}) })
+  // Idle, either way starts a turn. Mid-turn, only an answer that may approve something waits for its
+  // own; any other goes by the queue, which puts it in the running turn.
+  const isHere = isOwner && !!text && canAnswerHere(r, response, lane, surface) && (!isBusy || mayNeedApproval(r, text))
+  if (isHere) beginAnswer(r.id)
+  const res = await aq($, 'respond', { id: r.id, rev: r.rev, response, text, via: 'pane', ...(shown ? { shown } : {}), ...(isHere ? { here: { lane, token } } : {}) })
+    .catch((err: unknown) => { if (isHere) dropAnswer(r.id); throw err })
+  if (isHere && res.ok && res.here) submitAnswer($, r, text!, res.rev, res.here, () => kick($))
+  else if (isHere) dropAnswer(r.id)
   const late = (res.already_settled ?? []) as { id: string; state: string }[]
   const msg = res.ok
     ? `${r.id}: ${response} recorded (rev ${res.rev}) · ${res.state.replace(/_/g, ' ')}${late.length ? ` · already settled: ${late.map(i => `${i.id} ${i.state}`).join(', ')}` : ''}`
@@ -944,6 +976,7 @@ async function cardBrief($: any, r: NkRequest) {
     `Title: ${r.title}`,
     `Ask: ${r.ask}`,
   ]
+  if (r.kind === 'refusal') lines.push(`Blocked action: ${r.brief?.refusal?.action ?? 'unknown'}`, 'This is a notice. Only the user typing in that session can approve the action; no agent or card reply can.')
   if (r.kind === 'approval') lines.push('APPROVALS DISABLED: do not act on any prior queue approval; participant binding is not fixed.')
   if (r.domain) lines.push(`Domain: ${r.domain}`)
   if (r.scope) lines.push(`Scope: ${r.scope}`)
@@ -995,6 +1028,8 @@ async function toolResult($: any, data: unknown) {
 }
 
 async function notOwnerResult($: any) {
+  if (fault) return toolResult($, { ok: false, error: fault.error, next: fault.next ?? 'Tell the user directly in your reply.' })
+  if (!isLaneRead) return toolResult($, { ok: false, error: 'Needs Attention has not read its queue yet, so nothing was recorded.', next: 'Try once more in a few seconds. If it still fails, tell the user directly.' })
   return toolResult($, { ok: false, error: `lane "${lane}" is held by another live session; this session cannot act for it. Tell the user directly.` })
 }
 
@@ -1105,9 +1140,9 @@ async function doctorChecks($: any, opts: { roundtrip?: boolean } = {}) {
   // Not read for six intervals (a minute at least); a session just started may not have read it yet.
   const queueStale = lastSyncAt ? now - lastSyncAt > Math.max(60_000, every * 6) : now - (started || now) > 60_000
   rows.push({
-    state: queueStale ? 'fail' : 'ok', label: 'Local queue',
-    detail: `${describeEvery(every)} · last ${ago(now, lastSyncAt)} · lane owner ${isOwner ? 'yes' : 'no'} · ${open.length} open of ${mine.length} here`,
-    next: 'the local store is not being read; restart this session, and if it stays, run /needs-attention doctor again and send the output to the mod owner',
+    state: queueStale || fault ? 'fail' : 'ok', label: 'Local queue',
+    detail: fault ? fault.error : `${describeEvery(every)} · last ${ago(now, lastSyncAt)} · lane owner ${isOwner ? 'yes' : 'no'} · ${open.length} open of ${mine.length} here`,
+    next: fault?.error.startsWith(OLD_NODE) ? 'restart this session from a terminal with a newer Node (node --version shows which)' : 'the local store is not being read; restart this session, and if it stays, run /needs-attention doctor again and send the output to the mod owner',
   })
   // Before the broker rows: a process finds this out from a refused delivery too, with no broker set.
   if (edgeState.noSession) rows.push({ state: 'warn', label: 'No session', detail: 'this process has no session: its conversation goes on in another one, which has its cards', next: 'answer and work in that session; this window can be closed' })
@@ -1475,6 +1510,7 @@ async function renderBand($: any, e: any, next: any) {
   )
 }
 
+const OPTION_LABEL = 30
 let lastPaneMode = ''
 async function renderPane($: any, e: any) {
   const { Box, Text, Button, Input } = $.ui.resolve(e) as any
@@ -1492,7 +1528,8 @@ async function renderPane($: any, e: any) {
   const kb = (k: string) => (keyOnly ? { plain: true, hotkey: k } : {})
   const mode = `${surface} · fullscreen ${e.viewport?.isFullscreen ?? '?'} · ${keyOnly ? 'keyboard' : 'clickable'}`
   if (mode !== lastPaneMode) { lastPaneMode = mode; diag.note('pane', `drawn: ${mode}`) }
-  if (!snap) return <Text dimColor>Needs Attention: loading…</Text>
+  const broken = await read($, queueFault)
+  if (!snap) return broken ? <Text color="red">Needs Attention cannot read its queue: {broken}</Text> : <Text dimColor>Needs Attention: loading…</Text>
   if (view === 'insights') return insightsView({ Box, Text, Button }, await read($, insightsAtom), width, $, keyOnly)
 
   const now = Date.parse(snap.now)
@@ -1535,7 +1572,7 @@ async function renderPane($: any, e: any) {
   // not fit the room, each long line keeps one row and ends in an ellipsis.
   const rowsOf = (t?: string | null) => (t ? Math.ceil(stripMd(t).length / Math.max(1, width - 4)) : 0)
   // Hotkeys go to the first card that can be answered: two cards on one key would press neither.
-  const keyed = open.find(r => !isGone(r, now) && r.kind !== 'approval' && (r.state === 'awaiting_human' || r.state === 'deferred'))?.id
+  const keyed = open.find(r => !isGone(r, now) && r.kind !== 'approval' && r.kind !== 'refusal' && (r.state === 'awaiting_human' || r.state === 'deferred'))?.id
   const cursor = await read($, paneCursor)
   const selected = open.find(r => r.id === cursor) ?? open.find(r => r.id === keyed) ?? open[0]
   const at = selected ? open.indexOf(selected) : -1
@@ -1550,12 +1587,14 @@ async function renderPane($: any, e: any) {
     const [label, color] = r.kind === 'approval' ? ['DISABLED', 'yellow']
       : stale ? [`SESSION NOT SEEN FOR ${ago(new Date(lastSeenOf(r)!).toISOString()).replace(' ago', '')}`, 'magenta']
       : STATE[r.state] ?? [r.state, 'white']
-    const answerable = r.kind !== 'approval' && (r.state === 'awaiting_human' || r.state === 'deferred')
+    const isRefusal = r.kind === 'refusal'
+    const isHere = r.lanes.some(l => l.lane === lane)
+    const answerable = r.kind !== 'approval' && !isRefusal && (r.state === 'awaiting_human' || r.state === 'deferred')
     const origin = r.lanes.find(l => l.lane === r.origin_lane) ?? r.lanes[0]
     return (
       <Box key={`card-${r.id}`} flexDirection="column" borderStyle="round" borderColor={color} paddingX={1} width={width}>
         <Text>
-          <Text bold color={color}>{r.ask_type === 'go-ahead' ? 'GO-AHEAD' : r.kind.toUpperCase()}</Text>
+          <Text bold color={color}>{isRefusal ? 'BLOCKED BY AUTO MODE' : r.ask_type === 'go-ahead' ? 'GO-AHEAD' : r.kind.toUpperCase()}</Text>
           {r.source === 'turn-end' && <Text dimColor> · end of turn</Text>}
           <Text dimColor> · {r.id} · </Text>
           <Text color={color}>{label}</Text>
@@ -1576,19 +1615,29 @@ async function renderPane($: any, e: any) {
             <Button key={`ack-${r.id}`} label="Ack" {...hk('a')} onPress={pressed($, `ack-${r.id}`, () => respond($, r, 'ack'))} />
           )}
           {answerable && r.kind === 'decision' && (r.options ?? []).map((o, i) => (
-            <Button key={`opt-${r.id}-${i}`} label={o.slice(0, 30)} {...hk(String(i + 1))} onPress={pressed($, `opt-${r.id}-${i}`, () => respond($, r, 'reply', o))} />
+            <Button key={`opt-${r.id}-${i}`} label={o.length > OPTION_LABEL ? `${i + 1}. ${o.slice(0, OPTION_LABEL - 4)}…` : o} {...hk(String(i + 1))} onPress={pressed($, `opt-${r.id}-${i}`, () => respond($, r, 'reply', o, surface))} />
           ))}
           {answerable && <Button key={`reply-${r.id}`} label="Reply" {...hk('r')} onPress={pressed($, `reply-${r.id}`, () => toggleReply($, r.id, surface))} />}
           {answerable && r.state === 'awaiting_human' && <Button key={`defer-${r.id}`} label="Defer" {...hk('f')} onPress={pressed($, `defer-${r.id}`, () => respond($, r, 'defer'))} />}
           {stale && <Button key={`dismiss-${r.id}`} label="Dismiss" variant="primary" {...kb('x')} onPress={pressed($, `dismiss-${r.id}`, () => dismiss($, [r]))} />}
           {answerable && r.source === 'turn-end' && <Button key={`naq-${r.id}`} label="Not a question" {...hk('n')} onPress={pressed($, `naq-${r.id}`, () => notAQuestion($, r))} />}
-          <Button key={`brief-${r.id}`} label="Copy for agent" {...kb('c')} onPress={pressed($, `brief-${r.id}`, () => copyBrief($, r, surface))} />
-          {origin?.session && (
+          {isRefusal && refusalButtons({ Button }, r, isHere, kb, pressed($, `refusal-copy-${r.id}`, () => copyText($, r.brief?.refusal?.text ?? '', surface, 'copied; read it, then paste it into the session yourself')),
+            pressed($, `refusal-resume-${r.id}`, () => origin && copyLaneCommand($, origin, surface)))}
+          {!isRefusal && <Button key={`brief-${r.id}`} label="Copy for agent" {...kb('c')} onPress={pressed($, `brief-${r.id}`, () => copyBrief($, r, surface))} />}
+          {!isRefusal && origin?.session && (
             <Button key={`lanecmd-${r.id}`} label="Copy lane command" {...kb('l')} onPress={pressed($, `lanecmd-${r.id}`, () => copyLaneCommand($, origin, surface))} />
           )}
         </Box>
         {r.kind === 'approval' && <Text color="yellow">Approvals disabled until participant binding is fixed. Do not act on prior queue approvals.</Text>}
-        {stripMd(r.ask) !== stripMd(r.title) && !/\*\*Decision:\*\*/.test(r.ask) && <Text {...fit}>{stripMd(r.ask)}</Text>}
+        {/* A question is never cut: the answer agrees to all of it. */}
+        {shownAsk(r) && <Text {...(answerable && (r.kind === 'decision' || canAnswerHere(r, 'reply', lane, surface)) ? {} : fit)}>{shownAsk(r)}</Text>}
+        {answerable && whyItAsks(r) && <Text color="yellow">{whyItAsks(r)}</Text>}
+        {answerable && r.kind === 'decision' && (r.options ?? []).map((o, i) => o.length > OPTION_LABEL &&
+          <Text key={`full-${r.id}-${i}`}>{i + 1}. {o}</Text>)}
+        {answerable && (r.origin_lane !== lane || surface !== 'terminal') && mayNeedApproval(r) && (
+          <Text color="yellow">Answer in the terminal of the {r.origin_lane} session if your yes should clear a push or another action Auto mode checks. From here it arrives as a message.</Text>
+        )}
+        {isRefusal && refusalBody({ Text }, r, isHere)}
         {r.brief?.situation && r.brief.situation !== r.ask && <Text dimColor {...fit}>Situation: {stripMd(r.brief.situation)}</Text>}
         {r.attrs && (
           <Text dimColor>{[
@@ -1599,7 +1648,7 @@ async function renderPane($: any, e: any) {
         )}
         {r.self_check && <Text color="yellow">Check it yourself: {r.self_check}</Text>}
         {r.scope && <Text>Scope: <Text bold>{r.scope}</Text></Text>}
-        <Text dimColor {...fit}>Blocked: {r.blocked} · Continues: {r.continues}</Text>
+        {!isRefusal && <Text dimColor {...fit}>Blocked: {r.blocked} · Continues: {r.continues}</Text>}
         {answerable && !tight && <Text dimColor>If deferred: {r.defer_consequence}</Text>}
         {r.verify_command && <Text dimColor>Agent will recheck: {r.verify_command}</Text>}
         {r.note && <Text color="red">{r.note}</Text>}
@@ -1625,7 +1674,7 @@ async function renderPane($: any, e: any) {
             placeholder={r.kind === 'action' ? 'note for the agent (no secrets); it still has to recheck' : 'your answer'}
             submitLabel="send"
             autoFocus
-            onSubmit={(v: string) => pressed($, `send-${r.id}`, () => respond($, r, 'reply', v.trim()))()}
+            onSubmit={(v: string) => pressed($, `send-${r.id}`, () => respond($, r, 'reply', v.trim(), surface))()}
           />
         )}
       </Box>
@@ -1690,8 +1739,9 @@ async function renderPane($: any, e: any) {
         <Text dimColor> · </Text>
         <Text color={waiting ? 'yellow' : 'green'}>{`${waiting} awaiting you · ${openCount} open`}</Text>
         {gone.length > 0 && <Text color="magenta">{` · ${gone.length} from sessions not seen for a day`}</Text>}
-        <Text dimColor> · {shortLane}{isOwner ? '' : ' (not owner)'}</Text>
+        <Text dimColor> · {shortLane}{isOwner || broken ? '' : ' (not owner)'}</Text>
       </Text>
+      {broken && <Text color="red">The queue cannot be read, so these cards may be out of date: {broken}</Text>}
       {keyOnly && (
         <Text color="cyan">{e.props.isFocused
           ? 'Keys work here: press the key beside an action · arrows scroll · Esc: back to the prompt · ctrl+x x: close'
@@ -1805,6 +1855,9 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     await clearPushApproval($)
     if (dormant) return next(e)
+    replied(null)
+    // With open items on, ending the lane below closes its notices after it has looked at the items.
+    if (isOwner && lane && (e.reason === 'clear' || !itemsOn)) await closeNotices($, me(), lastRequests, 'the session ended').catch(() => {})
     // The session ends: its open items go to the person on a wrap-up card now, not after the quiet half hour.
     if (e.reason !== 'clear' && itemsOn && isOwner && lane) await aq($, 'wrapup', { lane, token, ended: true }).catch(() => {})
     if (e.reason === 'clear') {
@@ -1812,10 +1865,17 @@ export const register: Register = on => {
       needsBrief = true
       injected.clear()
       acked.clear()
+      forgetAnswers()
       if (lane) await aq($, 'lane-reset', { lane, token })
     }
     return next(e)
   })
+
+  // Auto mode refused a call, in this conversation or a subagent of it. Only told: the refusal stands.
+  on('classic.PermissionDenied', async ($, e, next) => {
+    if (!dormant && isOwner && lane) await noteRefusal($, e, me())
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('turn.start', async ($, e, next) => {
     startPushTurn(e)
@@ -1827,6 +1887,12 @@ export const register: Register = on => {
       isBusy = true
       appendedThisTurn = []
       publishedThisTurn = false
+      // Before the turn runs: it can be refused something, or call attention_resolve, at once.
+      const answered = answerIn(e.text)
+      if (answered) {
+        replied(answered)
+        await answerArrived($, answered, { lane, token })
+      }
     }
     return next(e)
   })
@@ -1877,6 +1943,7 @@ export const register: Register = on => {
 
   on('prompt.submit', async ($, e, next) => {
     const drop = rejectUnapprovedPushPrompt(e, next.origin.isByPerson === true)
+      ?? checkAnswer(e)
     if (drop) return drop
     // Still setting up: wait briefly, then let the prompt go without the guidance.
     if (!(await whenReady($)) || dormant) return next(e)
@@ -1886,6 +1953,9 @@ export const register: Register = on => {
     // open, and so do the older ones the person has not answered (docs/scenarios.md S1, S2, S7).
     let left = ''
     if (carryFrom) await carryOver($)
+    // Back in the conversation, by hand or over Remote Control: what was blocked is settled here.
+    if (isOwner && lane && (e.origin.kind === 'composer' || e.origin.kind === 'bridge') && !DELIVERY_TAG.test(e.text) && replyKind(e.text) !== 'none')
+      await closeNotices($, me(), lastRequests, 'the person typed in the session')
     if (e.origin.kind === 'composer' && !DELIVERY_TAG.test(e.text)) {
       // The last sync may predate the card the turn just ended on: read the queue as it is now.
       if (unlisted || openTurnEndCards().length) {
@@ -1981,6 +2051,13 @@ export const register: Register = on => {
 
   on('tool.run', { tool: 'mcp__needs-attention__attention_publish' }, async ($, e) => {
     if (!isOwner) return notOwnerResult($)
+    // Before anything is posted. An action card is work the person does by hand: that needs no approval.
+    const ask = e as { kind?: string; title?: string; ask?: string }
+    if (ask.kind !== 'action' && await holdQuestion($, me(), lastRequests, stripMd(String(ask.title ?? '')), stripMd(String(ask.ask ?? '')))) {
+      kick($)
+      return toolResult($, { ok: false, error: 'Not posted: Auto mode blocked this action after a card reply, and another card reply cannot clear it. The question is on the notice in the pane.',
+        next: 'Ask for approval in your reply, naming the exact action and its riskiest effect. The user has to answer by typing in this session.' })
+    }
     const res = await aq($, 'publish', { ...(e as any), tool: undefined, tool_use_id: undefined, lane, token, session: await $.session.id(), cwd, marker: await markerOf($) })
     kick($)
     if (res.ok) $.ui.toast(`Needs Attention ${res.deduped ? '(joined existing)' : 'published'}: ${res.id}`)

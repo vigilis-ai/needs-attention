@@ -465,7 +465,7 @@ const COMMON = new Set(('about after again also another anything because been be
   'ahead build start decision question now today first then okay').split(' '))
 // moved, moving, moves → move: a reworded question keeps its words in another form.
 const stem = (w: string) => (/\d/.test(w) ? w : w.replace(/(?<=...)(ing|ed|es|s)$/, '').replace(/(?<=...)e$/, ''))
-const namingWords = (t: string) => new Set((stripMd(t).toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? []).filter(w => (w.length > 3 || /\d/.test(w)) && !COMMON.has(w)).map(stem))
+export const namingWords = (t: string) => new Set((stripMd(t).toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? []).filter(w => (w.length > 3 || /\d/.test(w)) && !COMMON.has(w)).map(stem))
 export function sameQuestion(open: { title: string; ask?: string | null }, next: { title: string; ask?: string | null }): boolean {
   if (stripMd(open.title).trim().toLowerCase() === stripMd(next.title).trim().toLowerCase()) return true
   let was = namingWords(open.title)

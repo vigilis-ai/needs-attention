@@ -59,7 +59,7 @@ function refresh(db, env, since) {
   ensure(db)
   const rows = db.prepare(`SELECT r.*, l.session FROM requests r JOIN request_lanes l ON l.request_id = r.id AND l.lane = r.origin_lane
     LEFT JOIN ask_facts f ON f.request_id = r.id
-    WHERE r.kind != 'approval' AND r.created_at >= ? AND (f.request_id IS NULL OR f.reply_at IS NULL OR f.verdict IS NULL)`).all(since)
+    WHERE r.kind NOT IN ('approval','refusal') AND r.created_at >= ? AND (f.request_id IS NULL OR f.reply_at IS NULL OR f.verdict IS NULL)`).all(since)
   const dir = projectsDir(env), cache = new Map(), replies = new Map()
   const t = new Date().toISOString()
   const put = db.prepare(`INSERT INTO ask_facts (request_id, reply_at, wait_ms, turns_before, checked_at) VALUES (?,?,?,?,?)
@@ -140,7 +140,7 @@ export function report(db, a, env = process.env) {
   refresh(db, env, since)
   const rows = db.prepare(`SELECT r.id, r.ask_type, r.source, r.attrs, r.created_at, l.session, l.cwd, f.wait_ms, f.turns_before, f.verdict
     FROM requests r JOIN request_lanes l ON l.request_id = r.id AND l.lane = r.origin_lane LEFT JOIN ask_facts f ON f.request_id = r.id
-    WHERE r.kind != 'approval' AND r.created_at >= ?`).all(since).map(r => ({ ...r, attrs: r.attrs ? JSON.parse(r.attrs) : {}, hasRec: !!(r.attrs && JSON.parse(r.attrs).recommendation) || r.ask_type === 'go-ahead', repo: (r.cwd ?? '').replace(/\/+$/, '').split('/').at(-1) || 'other' }))
+    WHERE r.kind NOT IN ('approval','refusal') AND r.created_at >= ?`).all(since).map(r => ({ ...r, attrs: r.attrs ? JSON.parse(r.attrs) : {}, hasRec: !!(r.attrs && JSON.parse(r.attrs).recommendation) || r.ask_type === 'go-ahead', repo: (r.cwd ?? '').replace(/\/+$/, '').split('/').at(-1) || 'other' }))
   const sortWait = xs => xs.sort((x, y) => y.waitMs - x.waitMs)
   return {
     ok: true, days, since,

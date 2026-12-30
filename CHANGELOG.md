@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Saying yes on a card can now clear a push or another action Auto mode checks. Answer in the terminal
+of the session that asked (Go ahead, an option or a Reply) and the answer starts a turn that Claude
+Code counts as yours. Before, every answer arrived as a message from the plugin, which Auto mode may
+not take as your word. Mid-turn, an answer that may approve an action waits for the running turn to
+end; any other still reaches that turn. Answers from another session, a broker or a phone still
+arrive as messages, and a card that may need approval says where to answer. Your explicit rules still
+apply. A card that asks because the action reaches production says so. The pane also shows long options in full
+(`docs/scenarios.md`, When a yes on a card counts as approval).
+
+When Auto mode still refuses an action after you answered a card, a notice now says so and sends you to the
+session. An answer that came as a message cannot clear that refusal, but the session's next question used to become
+another card, and answering it led to the same refusal. A question that names the refused action is now
+shown on the notice instead; other questions still get their own card, also when they ask for the same kind of action on another branch, repository or pull request. The notice has two buttons, and both only copy: approval text for one exact
+action whose own words state its effect (or a prompt to review anything else), and the command that resumes the session
+(`docs/scenarios.md`, When Auto mode refuses).
+
+When the queue cannot be read, the tools, the pane and `/needs-attention doctor` now give the real
+reason. Before, the agent was told that another live session held the lane, and the doctor called the
+queue fine. The usual cause is a terminal on a Node older than 22.13: the message names the version found.
+
 ## 1.11.1 — 2026-12-28
 
 The open items block no longer says nothing is needed from you. Its heading was "Open items, nothing
