@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.12.0 — 2026-12-30
 
 Saying yes on a card can now clear a push or another action Auto mode checks. Answer in the terminal
 of the session that asked (Go ahead, an option or a Reply) and the answer starts a turn that Claude
@@ -16,7 +16,8 @@ session. An answer that came as a message cannot clear that refusal, but the ses
 another card, and answering it led to the same refusal. A question that names the refused action is now
 shown on the notice instead; other questions still get their own card, also when they ask for the same kind of action on another branch, repository or pull request. The notice has two buttons, and both only copy: approval text for one exact
 action whose own words state its effect (or a prompt to review anything else), and the command that resumes the session
-(`docs/scenarios.md`, When Auto mode refuses).
+(`docs/scenarios.md`, When Auto mode refuses). The notice is covered by tests, but has not yet been seen with a
+refusal in everyday use. It never approves or runs anything.
 
 When the queue cannot be read, the tools, the pane and `/needs-attention doctor` now give the real
 reason. Before, the agent was told that another live session held the lane, and the doctor called the
